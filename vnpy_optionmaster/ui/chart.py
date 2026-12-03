@@ -3205,7 +3205,7 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
             (self.vi_check, "show_vi", True),
             (self.pinned_check, "show_pinned", True),
             (self.delta_lines_check, "show_delta_lines", False),
-            (self.atm_check, "show_atm", True),
+            (self.atm_check, "show_atm", False),
             (self.futures_check, "show_futures", True),
             (self.current_price_check, "show_current_price", True),
             (self.fut_sigma_check, "show_fut_sigma", True),
@@ -3215,7 +3215,7 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
             box.setChecked(data.get(key, default))
             box.blockSignals(False)
         self.interval_combo.setCurrentText(data.get("interval", "1H"))
-        self.refresh_interval_spin.setValue(data.get("refresh_interval", 5))
+        self.refresh_interval_spin.setValue(data.get("refresh_interval", 1))
         # Setting this checked starts the timer via _on_auto_refresh_toggled.
         self.auto_refresh_check.setChecked(data.get("auto_refresh", True))
 
@@ -3337,7 +3337,7 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
         # ATM のデルタ線とピン留め線（残像・理論減衰・差分を含む）の表示/非表示。
         # Put / Call だけ見たいときに ATM の2本をまとめて消せる。
         self.atm_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("ATM")
-        self.atm_check.setChecked(True)
+        self.atm_check.setChecked(False)
         self.atm_check.setToolTip(
             "ATM (Δ0.50) のデルタ線とピン留め線（残像・理論減衰・差分を含む）の表示/非表示"
         )
@@ -3392,7 +3392,7 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
         self.refresh_interval_spin: QtWidgets.QSpinBox = QtWidgets.QSpinBox()
         self.refresh_interval_spin.setMinimum(1)
         self.refresh_interval_spin.setMaximum(120)
-        self.refresh_interval_spin.setValue(5)
+        self.refresh_interval_spin.setValue(1)
         self.refresh_interval_spin.setSuffix("分")
         self.refresh_interval_spin.setFixedWidth(60)
         self.refresh_interval_spin.setToolTip("自動更新の間隔（分）")
@@ -4368,7 +4368,7 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
                 ax.plot(
                     x, vi_values,
                     color=self.VI_COLOR, linewidth=1.6, alpha=0.95,
-                    label="日経VI", marker=".", markersize=3,
+                    label="日経VI", marker="x", markersize=4,   # ピン留め線と同じ ×
                 )
                 # IV理論減衰（デルタ線と同じ: 直近のピークから 1/√t で減衰）
                 if self.vi_decay_check.isChecked():
@@ -4858,8 +4858,13 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
             tick_positions = [i for i in range(0, n_dates, step)]
             tick_labels = [date_labels[i][5:] for i in range(0, n_dates, step)]
 
-        title: str = f"IV時系列 — {delta_selection}" if delta_selection != "全デルタ" else "IV時系列（デルタレベル別）"
-        ax.set_title(title, fontsize=12)
+        month_text: str = self.month_combo.currentText()
+        month_part: str = f"（限月{month_text}）" if month_text != "全て" else "（全限月）"
+        title: str = (
+            f"IV時系列 — {delta_selection}{month_part}"
+            if delta_selection != "全デルタ" else f"IV時系列{month_part}"
+        )
+        ax.set_title(title, fontsize=11, pad=3)
         ax.set_ylabel("IV (年率%)")
 
         # IV目盛りを右側にも（左と同じ値。secondary_yaxis は ax の範囲に
@@ -4877,7 +4882,7 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
             bottom_ax = ax
         bottom_ax.set_xticks(tick_positions)
         bottom_ax.set_xticklabels(tick_labels, rotation=45, ha="right", fontsize=8)
-        bottom_ax.set_xlabel("日付")
+        bottom_ax.set_xlabel("")       # 「日付」は出さない（縦を広く使う）
         for upper_ax in (ax, ax_skew):
             if upper_ax is None or upper_ax is bottom_ax:
                 continue
@@ -4944,16 +4949,55 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
         #   左: IV目盛り＋「IV (年率%)」
         #   右: IV目盛りの列（IV の札＋差分）、先物があればその外に
         #       先物目盛り・札の列＋「先物価格」
-        bottom_margin = 0.07 if ax_skew is not None else 0.08
         fig_w_px: float = max(self.fig.get_figwidth() * self.fig.dpi, 1.0)
+        fig_h_px: float = max(self.fig.get_figheight() * self.fig.dpi, 1.0)
         pt_to_frac: float = self.fig.dpi / 72.0 / fig_w_px
+        pt_to_hfrac: float = self.fig.dpi / 72.0 / fig_h_px
+        # 上: タイトル1行だけ。下: 45°に傾けた日時の目盛りの高さだけ。
+        top_pt: float = 18.0
+        longest: int = max((len(t) for t in tick_labels), default=5)
+        bottom_pt: float = 12.0 + longest * 8 * 0.62 * 0.71
         left_pt: float = 40.0
         right_pt: float = fut_axis_off + (60.0 if ax2 is not None else 2.0)
         self.fig.subplots_adjust(
             left=min(left_pt * pt_to_frac, 0.15),
             right=max(1.0 - right_pt * pt_to_frac, 0.75),
-            top=0.96, bottom=bottom_margin, hspace=0.05,
+            top=max(1.0 - top_pt * pt_to_hfrac, 0.85),
+            bottom=min(bottom_pt * pt_to_hfrac, 0.2), hspace=0.05,
         )
+
+        # 先物 0.5σ の幅（σ横線1段の間隔）を、先物の値段と、IV軸での
+        # 高さ（同じ縦の長さが IV で何ポイントか）で右上の先物の凡例に足す。
+        #   先物: 前日終値 × ATM日率IV × 0.5
+        #   IV  : その値段幅 × (IV軸の幅 / 先物軸の幅)
+        if ax2 is not None and self._fut_pre_close and atm_now:
+            half_sigma: float = (
+                self._fut_pre_close * atm_now / 100.0 / (252 ** 0.5) * 0.5
+            )
+            f_lo, f_hi = ax2.get_ylim()
+            i_lo, i_hi = ax.get_ylim()
+            if f_hi > f_lo:
+                iv_equiv: float = half_sigma * (i_hi - i_lo) / (f_hi - f_lo)
+                handles: list = []
+                labels: list[str] = []
+                leg = ax2.get_legend()
+                if leg is not None:
+                    handles = list(
+                        getattr(leg, "legend_handles", None)
+                        or getattr(leg, "legendHandles", [])
+                    )
+                    labels = [t.get_text() for t in leg.get_texts()]
+                # 記号なしの行（文字だけ）
+                blank = Line2D([], [], linestyle="none", marker="none")
+                handles += [blank, blank]
+                labels += [
+                    f"先物 0.5σ = {half_sigma:,.0f}",
+                    f"≒ IV軸 {iv_equiv:.2f}",
+                ]
+                ax2.legend(
+                    handles, labels, loc="upper right",
+                    fontsize=8, framealpha=0.7,
+                )
 
         # 札はレイアウト確定後に置く（画面上の間隔を px で決めるため）。
         # 先物の札は別の列（先物目盛りの列）なので避けなくてよい。
@@ -5104,7 +5148,7 @@ class EntrySignalChart(QtWidgets.QWidget):
     DAILY_END_HOUR: int = 15
     DAILY_END_MINUTE: int = 45
 
-    MAX_COLUMNS: int = 120
+    MAX_COLUMNS: int = 800
 
     # 「セッション開始」から何セッションぶん遡るかの選択肢。細かいところは
     # 1刻み、長く遡るところは粗く。2セッションで約1営業日。
@@ -5204,7 +5248,7 @@ class EntrySignalChart(QtWidgets.QWidget):
         self.session_combo.view().setMinimumWidth(65)
         for count in self.SESSION_COUNTS:
             self.session_combo.addItem(str(count), count)
-        self.session_combo.setCurrentText("14")
+        self.session_combo.setCurrentText("6")
         self.session_combo.setToolTip(
             "「セッション開始」から何セッションぶん遡って表示するか。\n"
             "1 = 今のセッションだけ / 2 = 1つ前のセッションから。\n"
@@ -5241,7 +5285,7 @@ class EntrySignalChart(QtWidgets.QWidget):
         self.interval_combo.view().setMinimumWidth(70)
         for label, _minutes in self.INTERVALS:
             self.interval_combo.addItem(label)
-        self.interval_combo.setCurrentText("30m")
+        self.interval_combo.setCurrentText("15m")
         self.interval_combo.currentTextChanged.connect(self.run_analysis)
 
         # How many bars the grid may draw. 1m足 over a whole session needs a
@@ -5309,7 +5353,7 @@ class EntrySignalChart(QtWidgets.QWidget):
 
         # カーソル（十字線・値ラベル・情報ボックス）の表示切替。
         self.cursor_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("カーソル")
-        self.cursor_check.setChecked(True)
+        self.cursor_check.setChecked(False)
         self.cursor_check.setToolTip(
             "マウス位置の十字線と値ラベルを表示します。\n"
             "OFFにすると線もラベルも出ません（株価チャートのカーソルと同じ）。"
@@ -5326,6 +5370,13 @@ class EntrySignalChart(QtWidgets.QWidget):
             "この棒より大きければ、滑りでは説明できない買いが入っています。"
         )
 
+        # 日経VIの前日比（前日の引けのVIとの差、VIポイント）
+        self.vi_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("日経VI")
+        self.vi_check.setToolTip(
+            "日経VIの前日比（VIポイント）。基準は ATM などと同じ前日の引け\n"
+            "（基準固定なら直近の引け）の時点の日経VI。"
+        )
+
         # 約定枚数パネル（買い手が攻めた枚数を上、売り手が攻めた枚数を下）
         self.volume_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("枚数")
         self.volume_check.setToolTip(
@@ -5335,16 +5386,16 @@ class EntrySignalChart(QtWidgets.QWidget):
         )
         for box in (self.atm_check, self.put_check, self.call_check,
                     self.level_check, self.sigma_check, self.d002_put_check,
-                    self.d002_call_check, self.volume_check):
+                    self.d002_call_check, self.volume_check, self.vi_check):
             # 既定は Δ0.1 PUT/CALL・σ・枚数（使っている設定に合わせた）。
             # 初期値は必ず connect の前に入れる（接続後に変えると、
             # まだ揃っていないウィジェットを使って再描画が走る）。
             box.setChecked(box in (
                 self.put_check, self.call_check, self.volume_check,
-                self.sigma_check,
+                self.sigma_check, self.vi_check,
             ))
             if box not in (self.sigma_check, self.d002_put_check,
-                           self.d002_call_check):
+                           self.d002_call_check, self.vi_check):
                 box.setToolTip("この系列の表示/非表示")
             box.toggled.connect(self._redraw_only)
 
@@ -5359,6 +5410,16 @@ class EntrySignalChart(QtWidgets.QWidget):
             "1.00 にすると手前の系列で完全に隠れます。"
         )
         self.alpha_spin.valueChanged.connect(self._redraw_only)
+
+        # 前日比IV を棒ではなく線で描く（IV時系列チャートと同じ見た目）
+        self.line_mode_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("線")
+        self.line_mode_check.setChecked(True)
+        self.line_mode_check.setToolTip(
+            "前日比IVを線で描きます（IV時系列チャートと同じ）。\n"
+            "OFF にすると棒で描きます。行使価格が入れ替わった足は、\n"
+            "線では白抜きの丸、棒では破線の枠で示します。"
+        )
+        self.line_mode_check.toggled.connect(self._redraw_only)
 
         # Tick更新 is the only automatic refresh: the chart follows the tick
         # stream, so there is no periodic DB reload to configure. 更新 reloads
@@ -5406,11 +5467,13 @@ class EntrySignalChart(QtWidgets.QWidget):
         hbox.addWidget(self.call_check)
         hbox.addWidget(self.level_check)
         hbox.addWidget(self.sigma_check)
+        hbox.addWidget(self.vi_check)
         hbox.addWidget(self.d002_put_check)
         hbox.addWidget(self.d002_call_check)
         hbox.addWidget(self.volume_check)
         hbox.addWidget(self.cursor_check)
         hbox.addWidget(self.range_trend_check)
+        hbox.addWidget(self.line_mode_check)
         hbox.addWidget(QtWidgets.QLabel("透明度"))
         hbox.addWidget(self.alpha_spin)
         hbox.addStretch()
@@ -5451,11 +5514,13 @@ class EntrySignalChart(QtWidgets.QWidget):
             "interval": self.interval_combo.currentText(),
             "max_bars": self.max_bars_spin.value(),
             "fill_alpha": self.alpha_spin.value(),
+            "iv_line_mode": self.line_mode_check.isChecked(),
             "show_atm": self.atm_check.isChecked(),
             "show_put": self.put_check.isChecked(),
             "show_call": self.call_check.isChecked(),
             "show_level": self.level_check.isChecked(),
             "show_sigma": self.sigma_check.isChecked(),
+            "show_vi": self.vi_check.isChecked(),
             "show_d002_put": self.d002_put_check.isChecked(),
             "show_d002_call": self.d002_call_check.isChecked(),
             "show_volume": self.volume_check.isChecked(),
@@ -5483,19 +5548,23 @@ class EntrySignalChart(QtWidgets.QWidget):
         month: str = data.get("month", "")
         if month and self.month_combo.findText(month) >= 0:
             self.month_combo.setCurrentText(month)
-        self.interval_combo.setCurrentText(data.get("interval", "30m"))
+        self.interval_combo.setCurrentText(data.get("interval", "15m"))
         self.max_bars_spin.setValue(data.get("max_bars", self.MAX_COLUMNS))
         self.alpha_spin.setValue(data.get("fill_alpha", 0.45))
+        self.line_mode_check.blockSignals(True)
+        self.line_mode_check.setChecked(data.get("iv_line_mode", True))
+        self.line_mode_check.blockSignals(False)
         self.atm_check.setChecked(data.get("show_atm", False))
         self.put_check.setChecked(data.get("show_put", True))
         self.call_check.setChecked(data.get("show_call", True))
         self.level_check.setChecked(data.get("show_level", False))
         self.sigma_check.setChecked(data.get("show_sigma", True))
+        self.vi_check.setChecked(data.get("show_vi", True))
         self.d002_put_check.setChecked(data.get("show_d002_put", False))
         self.d002_call_check.setChecked(data.get("show_d002_call", False))
         self.volume_check.setChecked(data.get("show_volume", True))
         self.fixed_ref_check.setChecked(data.get("fixed_reference", False))
-        self.cursor_check.setChecked(data.get("show_cursor", True))
+        self.cursor_check.setChecked(data.get("show_cursor", False))
         self._range_trends = []
         for pair in data.get("range_trends", []):
             try:
@@ -5504,7 +5573,7 @@ class EntrySignalChart(QtWidgets.QWidget):
                 continue
             self._range_trends.append((start, end))
         self.auto_start_check.setChecked(data.get("auto_start", True))
-        saved_sessions: int = data.get("session_count", 14)
+        saved_sessions: int = data.get("session_count", 6)
         if self.session_combo.findText(str(saved_sessions)) < 0:
             # 以前の入力欄では一覧に無い数も選べた。近い方に寄せる。
             saved_sessions = min(
@@ -5765,6 +5834,7 @@ class EntrySignalChart(QtWidgets.QWidget):
                     "open": bar.open_price, "high": bar.high_price,
                     "low": bar.low_price, "close": bar.close_price,
                     "atm": 0.0, "put": 0.0, "call": 0.0, "lvl": 0.0,
+                    "vi": 0.0,
                     "p2": 0.0, "c2": 0.0, "p2s": 0, "c2s": 0,
                     "pc": bar.pre_close, "ps": 0, "cs": 0,
                     **{key: None for key, _field in _VOLUME_FIELDS},
@@ -5784,6 +5854,8 @@ class EntrySignalChart(QtWidgets.QWidget):
                 b["atm"] = bar.atm_iv * 100
             if getattr(bar, "atm_level_iv", 0):
                 b["lvl"] = bar.atm_level_iv * 100
+            if getattr(bar, "n225_vi", 0):
+                b["vi"] = bar.n225_vi           # 既に % 単位
             if bar.eris_p_iv:
                 b["put"] = bar.eris_p_iv * 100
             if bar.eris_c_iv:
@@ -5900,6 +5972,27 @@ class EntrySignalChart(QtWidgets.QWidget):
             else:
                 r["v_" + key] = current - before
 
+    def _vi_at(self, ref_dt: datetime) -> float | None:
+        """ref_dt 時点（以前で最後）の日経VI。先物の分足に記録した n225_vi
+        から読む。基準の時刻は日に1つなので、読んだ値は覚えておく。"""
+        cache: dict = self.__dict__.setdefault("_vi_ref_cache", {})
+        if ref_dt in cache:
+            return cache[ref_dt]
+        month: str = self.month_combo.currentText()
+        value: float | None = None
+        if month:
+            bars: list[BarData] = get_database().load_bar_data(
+                symbol=f"nk-{month}", exchange=Exchange.JPX,
+                interval=Interval.MINUTE,
+                start=ref_dt - timedelta(days=4), end=ref_dt,
+            )
+            for bar in reversed(bars):
+                if bar.datetime <= ref_dt and getattr(bar, "n225_vi", 0):
+                    value = bar.n225_vi
+                    break
+        cache[ref_dt] = value
+        return value
+
     def apply_prev_day_diff(self, r: dict) -> None:
         """Attach 前日比 for ATM / Δ0.1 Put / Δ0.1 Call to one bucket.
 
@@ -5917,6 +6010,7 @@ class EntrySignalChart(QtWidgets.QWidget):
         month: str = self.month_combo.currentText()
         r["d_atm"] = r["d_put"] = r["d_call"] = r["d_level"] = None
         r["d_p2"] = r["d_c2"] = None
+        r["d_vi"] = None
         if not month:
             return
 
@@ -5947,6 +6041,11 @@ class EntrySignalChart(QtWidgets.QWidget):
             else prev_day_option.get_prev_day_datetime(r["dt"])
             if prev_day_option is not None else None
         )
+
+        # 日経VI: その基準（前日の引けの日足スナップショット）時点の VI との差
+        ref_vi: float | None = self._vi_at(r["ref"]) if r.get("ref") else None
+        if r.get("vi") and ref_vi:
+            r["d_vi"] = r["vi"] - ref_vi
 
         if r["atm"] and a_prev:
             r["d_atm"] = r["atm"] - a_prev * 100
@@ -6328,6 +6427,7 @@ class EntrySignalChart(QtWidgets.QWidget):
                 dt=floor, open=price, high=price, low=price, close=price,
                 atm=last["atm"], put=last["put"], call=last["call"],
                 lvl=last.get("lvl", 0.0), pc=last.get("pc", 0.0),
+                vi=last.get("vi", 0.0),
                 ps=last["ps"], cs=last["cs"],
                 p2=last.get("p2", 0.0), c2=last.get("c2", 0.0),
                 p2s=last.get("p2s", 0), c2s=last.get("c2s", 0),
@@ -6348,6 +6448,10 @@ class EntrySignalChart(QtWidgets.QWidget):
             underlying = getattr(chain, "underlying", None)
             if underlying is not None and underlying.tick and underlying.tick.pre_close:
                 last["pc"] = underlying.tick.pre_close
+            if underlying is not None and underlying.tick and getattr(
+                underlying.tick, "n225_vi", 0
+            ):
+                last["vi"] = underlying.tick.n225_vi
             # 約定枚数はチェーン側が系列ごとに積んでいる累計値
             for key, field in _VOLUME_FIELDS:
                 value = getattr(chain, field, None)
@@ -6744,6 +6848,7 @@ class EntrySignalChart(QtWidgets.QWidget):
                 ("d_p2", "#9b7bff", "PUT Δ0.02", self.d002_put_check.isChecked()),
                 ("d_c2", "#ffa500", "CALL Δ0.02", self.d002_call_check.isChecked()),
                 ("d_sigma", "#ffff00", "先物σ", self.sigma_check.isChecked()),
+                ("d_vi", "#ff40ff", "日経VI", self.vi_check.isChecked()),
             )
             if shown
         ]
@@ -6762,9 +6867,85 @@ class EntrySignalChart(QtWidgets.QWidget):
             "d_atm": "as", "d_put": "ps", "d_call": "cs", "d_level": "as",
             "d_p2": "p2s", "d_c2": "c2s",
         }
+        line_mode: bool = self.line_mode_check.isChecked()
+        # 1時間足の始まりの足（その時の最初の足）。08:45 や 17:00 のような
+        # 立会の始まりも、その時の最初の足なので入る。1H以上の足は全部。
+        hour_starts: set[int] = {
+            i for i, r in enumerate(rows)
+            if i == 0
+            or r["dt"].replace(minute=0, second=0, microsecond=0)
+            != rows[i - 1]["dt"].replace(minute=0, second=0, microsecond=0)
+        }
         bars: list[tuple] = []
         for key, color, label in specs:
             strike_key: str = bar_strike_keys.get(key, "")
+            if line_mode:
+                # 線: IV時系列チャートと同じ（1.5px、小さな点）。値の無い足は
+                # 線を切る。行使価格が入れ替わった足は白抜きの丸で示す。
+                xs: list[float] = []
+                ys: list[float] = []
+                roll_x: list[int] = []
+                roll_y: list[float] = []
+                # 1時間足の始まりの点は短い太い横棒（株価チャートの iv_item の点と同じ）、
+                # それ以外は小さな点。株価チャートの1H足の1本が、ここでは
+                # 次の × までの線にあたる。
+                hour_x: list[int] = []
+                hour_y: list[float] = []
+                dot_x: list[int] = []
+                dot_y: list[float] = []
+                fixed_ref: bool = self.fixed_ref_check.isChecked()
+                for i, r in enumerate(rows):
+                    # 基準固定 OFF: 基準（前日の引け）が入れ替わる足（毎日17:00）
+                    # では、前の基準の最後の点とつながない（0から描き直し）。
+                    if (
+                        not fixed_ref and i
+                        and r.get("ref") is not None
+                        and rows[i - 1].get("ref") is not None
+                        and r["ref"] != rows[i - 1]["ref"]
+                    ):
+                        xs.append(i - 0.5)
+                        ys.append(float("nan"))
+                    xs.append(i)
+                    v = r.get(key)
+                    if v is None:
+                        ys.append(float("nan"))
+                        continue
+                    ys.append(v)
+                    all_values.append(v)
+                    if i in hour_starts:
+                        hour_x.append(i)
+                        hour_y.append(v)
+                    else:
+                        dot_x.append(i)
+                        dot_y.append(v)
+                    if strike_key and i:
+                        now_s = r.get(strike_key)
+                        prev_s = rows[i - 1].get(strike_key)
+                        if now_s is not None and prev_s is not None and now_s != prev_s:
+                            roll_x.append(i)
+                            roll_y.append(v)
+                ax_iv.plot(xs, ys, color=color, linewidth=1.5, zorder=2.5)
+                if dot_x:
+                    ax_iv.plot(
+                        dot_x, dot_y, linestyle="none", color=color,
+                        marker=".", markersize=3, zorder=2.5,
+                    )
+                if hour_x:
+                    # 株価チャートの iv_item の点と同じ印（短い太い横棒）。
+                    # 足の幅に合わせると、本数が多いとき（15m足で200本など）
+                    # 1px ほどになって見えないので、画面上の大きさで固定する。
+                    ax_iv.plot(
+                        hour_x, hour_y, linestyle="none", color=color,
+                        marker="_", markersize=9, markeredgewidth=3.0,
+                        zorder=2.55,
+                    )
+                if roll_x:
+                    ax_iv.plot(
+                        roll_x, roll_y, linestyle="none", marker="o",
+                        markersize=5, markerfacecolor="none",
+                        markeredgecolor=color, markeredgewidth=1.0, zorder=2.6,
+                    )
+                continue
             for i, r in enumerate(rows):
                 v = r.get(key)
                 if v is None:
@@ -6846,6 +7027,9 @@ class EntrySignalChart(QtWidgets.QWidget):
             ax_iv.spines[spine].set_visible(False)
         ax_iv.legend(
             handles=[
+                Line2D([], [], color=c, linewidth=1.5, marker=".",
+                       markersize=3, label=lab)
+                if line_mode else
                 Patch(facecolor=to_rgba(c, fill_alpha), edgecolor=c, label=lab)
                 for _k, c, lab in specs
             ],
@@ -6886,7 +7070,7 @@ class EntrySignalChart(QtWidgets.QWidget):
         # 並ぶ。札は株価チャートの iv_item と同じ A / P / C / 面。
         iv_tags: dict = {
             "d_atm": "A", "d_put": "P", "d_call": "C", "d_level": "面",
-            "d_p2": "P2", "d_c2": "C2",
+            "d_p2": "P2", "d_c2": "C2", "d_vi": "VI",
         }
         iv_y0, iv_y1 = ax_iv.get_ylim()
         for value_key, color, _label in specs:
