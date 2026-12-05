@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 from collections import Counter, deque
 from types import SimpleNamespace
+import bisect
 import copy
 import os
 import re
@@ -1081,6 +1082,7 @@ class OptionVolatilityChart(QtWidgets.QWidget):
         # don't overlay each other when the lines sit at similar strikes.
         chain_index = len(self.eris_p_strike_lines)
         label_shift = chain_index * 0.08
+        # コールのラベルもプットと同じく上側に置く（同じ高さの段）。
 
         self.eris_p_strike_lines[chain_symbol] = pg.InfiniteLine(
             angle=90,
@@ -1094,7 +1096,7 @@ class OptionVolatilityChart(QtWidgets.QWidget):
             movable=False,
             pen=c_line_pen,
             label="コールΔ0.1",
-            labelOpts={'position': min(0.95, 0.01 + label_shift), 'color': color, 'fill': (200,200,200,50), 'movable': False}
+            labelOpts={'position': max(0.05, 0.95 - label_shift), 'color': color, 'fill': (200,200,200,50), 'movable': False}
         )
 
         self.delta002_p_strike_lines[chain_symbol] = pg.InfiniteLine(
@@ -1109,7 +1111,7 @@ class OptionVolatilityChart(QtWidgets.QWidget):
             movable=False,
             pen=c_line_pen,
             label="コールΔ0.02",
-            labelOpts={'position': min(0.95, 0.04 + label_shift), 'color': color, 'fill': (200,200,200,50), 'movable': False}
+            labelOpts={'position': max(0.05, 0.92 - label_shift), 'color': color, 'fill': (200,200,200,50), 'movable': False}
         )
 
 
@@ -1137,9 +1139,9 @@ class OptionVolatilityChart(QtWidgets.QWidget):
 
         for line, base_position in (
             (self.eris_p_strike_lines[chain_symbol], max(0.05, 0.95 - label_shift)),
-            (self.eris_c_strike_lines[chain_symbol], min(0.95, 0.01 + label_shift)),
+            (self.eris_c_strike_lines[chain_symbol], max(0.05, 0.95 - label_shift)),
             (self.delta002_p_strike_lines[chain_symbol], max(0.05, 0.92 - label_shift)),
-            (self.delta002_c_strike_lines[chain_symbol], min(0.95, 0.04 + label_shift)),
+            (self.delta002_c_strike_lines[chain_symbol], max(0.05, 0.92 - label_shift)),
         ):
             self.strike_label_anchors.append((chain_symbol, line, base_position))
 
@@ -5202,6 +5204,18 @@ class EntrySignalChart(QtWidgets.QWidget):
         # them; we cache that clean canvas and repaint only the cursor on top.
         self._background = None
 
+        # ピン留め線（固定行使価格）。IV時系列チャートと同じく、最新の足の
+        # 行使価格（ATM / Δ0.1 / Δ0.02）に固定して、その銘柄のIVを追う。
+        #   _pin_strikes : 系列 → 固定した行使価格（更新/読み直しで付け直す）
+        #   _pin_iv      : 銘柄 → {15分足の開始時刻: IV(%)}（DBの15m足）
+        #   _pin_times   : 銘柄 → 上の時刻を並べたもの（bisect 用）
+        #   _pin_loaded  : 読み込んだ範囲のキー（限月, 銘柄, 開始）と最終時刻
+        self._pin_strikes: dict[str, int] = {}
+        self._pin_iv: dict[str, dict[datetime, float]] = {}
+        self._pin_times: dict[str, list[datetime]] = {}
+        self._pin_key: tuple | None = None
+        self._pin_dt: datetime | None = None
+
         self.init_ui()
         self._load_settings()
 
@@ -5421,6 +5435,28 @@ class EntrySignalChart(QtWidgets.QWidget):
         )
         self.line_mode_check.toggled.connect(self._redraw_only)
 
+        # デルタ線（Δで選び直す行使価格）とピン留め線（固定行使価格）の
+        # 表示切替。どの系列（ATM / PUT / CALL / Δ0.02）を出すかは上の
+        # 系列のチェックに従い、こちらは「どちらの線で出すか」を選ぶ。
+        self.delta_lines_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("デルタ線")
+        self.delta_lines_check.setChecked(True)
+        self.delta_lines_check.setToolTip(
+            "ATM / Δ0.1 / Δ0.02 のデルタ線（足ごとにその時のΔで行使価格を\n"
+            "選び直す線）の表示/非表示。ピン留め線だけ見たいときにOFF。"
+        )
+        self.delta_lines_check.toggled.connect(self._redraw_only)
+
+        self.pinned_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("ピン留め")
+        self.pinned_check.setChecked(False)
+        self.pinned_check.setToolTip(
+            "ピン留め線（固定行使価格）。IV時系列チャートと同じく、最新の足の\n"
+            "ATM / Δ0.1 / Δ0.02 の行使価格に固定し、その銘柄の前日比IVを追います\n"
+            "（破線＋×）。過去の値はDBの15分足（銘柄別）、最後の点はティックで\n"
+            "OptionMasterのチェーンから更新します。「更新」で行使価格を付け直します。\n"
+            "※15分足より細かい時間足では、その足を含む15分足の値を使います。"
+        )
+        self.pinned_check.toggled.connect(self._on_pinned_toggled)
+
         # Tick更新 is the only automatic refresh: the chart follows the tick
         # stream, so there is no periodic DB reload to configure. 更新 reloads
         # from the database on demand.
@@ -5471,6 +5507,8 @@ class EntrySignalChart(QtWidgets.QWidget):
         hbox.addWidget(self.d002_put_check)
         hbox.addWidget(self.d002_call_check)
         hbox.addWidget(self.volume_check)
+        hbox.addWidget(self.delta_lines_check)
+        hbox.addWidget(self.pinned_check)
         hbox.addWidget(self.cursor_check)
         hbox.addWidget(self.range_trend_check)
         hbox.addWidget(self.line_mode_check)
@@ -5524,6 +5562,8 @@ class EntrySignalChart(QtWidgets.QWidget):
             "show_d002_put": self.d002_put_check.isChecked(),
             "show_d002_call": self.d002_call_check.isChecked(),
             "show_volume": self.volume_check.isChecked(),
+            "show_delta_lines": self.delta_lines_check.isChecked(),
+            "show_pinned": self.pinned_check.isChecked(),
             "fixed_reference": self.fixed_ref_check.isChecked(),
             "show_cursor": self.cursor_check.isChecked(),
             "range_trends": [
@@ -5563,6 +5603,14 @@ class EntrySignalChart(QtWidgets.QWidget):
         self.d002_put_check.setChecked(data.get("show_d002_put", False))
         self.d002_call_check.setChecked(data.get("show_d002_call", False))
         self.volume_check.setChecked(data.get("show_volume", True))
+        # 表示時（showEvent）に読み込むので、ここでは信号を止めて切替だけ。
+        for box, key, default in (
+            (self.delta_lines_check, "show_delta_lines", True),
+            (self.pinned_check, "show_pinned", False),
+        ):
+            box.blockSignals(True)
+            box.setChecked(data.get(key, default))
+            box.blockSignals(False)
         self.fixed_ref_check.setChecked(data.get("fixed_reference", False))
         self.cursor_check.setChecked(data.get("show_cursor", False))
         self._range_trends = []
@@ -6006,6 +6054,14 @@ class EntrySignalChart(QtWidgets.QWidget):
         """
         # σは前日のIVを要らない（足の中だけで出せる）ので、先に入れておく。
         r["d_sigma"] = self.futures_sigma(r)
+        # 前日比IVのパネルに描く高さ。σの値そのものではなく、σ × IVの1σ
+        # （ATM IV / √252、σ帯と同じ）にする。こうすると先物 −1.0σ が
+        # IVの −1.0σ帯の上に乗る。式を約分すると先物の前日比(%)になる。
+        pc: float = r.get("pc") or 0.0
+        r["d_sigma_y"] = (
+            (r["close"] - pc) / pc * 100.0
+            if pc > 0 and r["d_sigma"] is not None else None
+        )
 
         month: str = self.month_combo.currentText()
         r["d_atm"] = r["d_put"] = r["d_call"] = r["d_level"] = None
@@ -6073,6 +6129,205 @@ class EntrySignalChart(QtWidgets.QWidget):
                 r["d_p2"] = r["p2"] - p2_prev * 100
             if r.get("c2") and c2_prev:
                 r["d_c2"] = r["c2"] - c2_prev * 100
+
+    # ------------------------------------------------------------ ピン留め
+    # 系列 → (固定する行使価格を持つ行のキー, 使う銘柄の種別)。ATM は
+    # 同じ行使価格の C と P の平均（前日側の ATM IV と同じ作り方）。
+    PIN_SERIES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+        ("atm", "as", ("C", "P")),
+        ("put", "ps", ("P",)),
+        ("call", "cs", ("C",)),
+        ("p2", "p2s", ("P",)),
+        ("c2", "c2s", ("C",)),
+    )
+
+    def _pin_symbol(self, cp: str, strike: int) -> str:
+        return f"nk-{self.month_combo.currentText()}-{cp}-{int(strike)}"
+
+    def _pin_symbols(self) -> set[str]:
+        return {
+            self._pin_symbol(cp, self._pin_strikes[series])
+            for series, _strike_key, cps in self.PIN_SERIES
+            if self._pin_strikes.get(series)
+            for cp in cps
+        }
+
+    def _anchor_pinned(self, rows: list[dict]) -> None:
+        """行使価格を最新の足に固定する（IV時系列チャートのピン留めと同じ）。"""
+        self._pin_strikes = {}
+        if not rows:
+            return
+        last: dict = rows[-1]
+        for series, strike_key, _cps in self.PIN_SERIES:
+            strike = last.get(strike_key)
+            if strike:
+                self._pin_strikes[series] = int(strike)
+
+    def _load_pinned_iv(self, rows: list[dict]) -> None:
+        """固定した銘柄の15分足IVをDBから読む。
+
+        記録側は15分足を毎分同じ時刻で上書きするので、同じ範囲なら前回の
+        最終時刻から読み直すだけでよい（形成中の足もそこで新しい値になる）。
+        読むのは全銘柄の15分足なので重い。ピン留めがONのときだけ呼ぶ。
+        """
+        symbols: set[str] = self._pin_symbols()
+        if not rows or not symbols:
+            self._pin_iv, self._pin_times = {}, {}
+            return
+
+        minutes: int = self._interval_minutes()
+        lookback: timedelta = (
+            timedelta(days=1) if minutes >= 1440 else timedelta(minutes=15)
+        )
+        window_start: datetime = rows[0]["dt"] - lookback
+        end: datetime = self._end_datetime()
+        key: tuple = (self.month_combo.currentText(), frozenset(symbols), window_start)
+
+        if key != self._pin_key or self._pin_dt is None:
+            self._pin_key = key
+            self._pin_iv = {}
+            self._pin_dt = None
+            start: datetime = window_start
+        else:
+            start = self._pin_dt
+
+        try:
+            bars: list[BarData] = get_database().load_option_data(
+                symbol="", exchange=Exchange.JPX,
+                interval=Interval.MINUTE15, start=start, end=end,
+            )
+        except Exception:
+            bars = []
+        for bar in bars:
+            if bar.symbol not in symbols or not bar.iv:
+                continue
+            self._pin_iv.setdefault(bar.symbol, {})[bar.datetime] = bar.iv * 100
+            if self._pin_dt is None or bar.datetime > self._pin_dt:
+                self._pin_dt = bar.datetime
+
+        self._pin_times = {
+            symbol: sorted(values) for symbol, values in self._pin_iv.items()
+        }
+
+    def _row_window(self, rows: list[dict], i: int) -> tuple[datetime, datetime]:
+        """i 本目の足に入る15分足の範囲 [lo, end)。その中の最後の15分足を使う。"""
+        r: dict = rows[i]
+        minutes: int = self._interval_minutes()
+        if minutes >= 1440:
+            end: datetime = r["dt"].replace(
+                hour=self.DAILY_END_HOUR, minute=self.DAILY_END_MINUTE
+            )
+            return end - timedelta(days=1), end
+        end = r["dt"] + timedelta(minutes=minutes)
+        if i + 1 < len(rows):
+            end = min(end, rows[i + 1]["dt"])
+        lo: datetime = r["dt"].replace(minute=r["dt"].minute - r["dt"].minute % 15)
+        return lo, end
+
+    def _pin_db_iv(self, symbol: str, lo: datetime, end: datetime) -> float | None:
+        times: list[datetime] | None = self._pin_times.get(symbol)
+        if not times:
+            return None
+        j: int = bisect.bisect_left(times, end) - 1
+        if j < 0 or times[j] < lo:
+            return None
+        return self._pin_iv[symbol][times[j]]
+
+    def _live_pin_ivs(self) -> dict[str, float]:
+        """固定した銘柄のライブIV(%)。OptionMaster のチェーンから読む。"""
+        chain = self._live_chain()
+        symbols: set[str] = self._pin_symbols()
+        if chain is None or not symbols:
+            return {}
+        live: dict[str, float] = {}
+        for cp, options in (("C", chain.calls), ("P", chain.puts)):
+            for option in options.values():
+                strike = getattr(option, "strike_price", 0)
+                iv = getattr(option, "mid_impv", 0)
+                if not strike or not iv:
+                    continue
+                symbol: str = self._pin_symbol(cp, strike)
+                if symbol in symbols:
+                    live[symbol] = iv * 100
+        return live
+
+    def apply_pinned(
+        self, r: dict, lo: datetime, end: datetime,
+        live: dict[str, float] | None = None,
+    ) -> None:
+        """ピン留め線の IV（pin_*）と前日比（d_pin_*）をその足に付ける。
+
+        前日比は apply_prev_day_diff と同じ: 同じ行使価格の前日の引けとの差
+        （基準固定なら直近の引け）。live があれば DB の値より優先する。
+        """
+        for series, _strike_key, _cps in self.PIN_SERIES:
+            r["pin_" + series] = None
+            r["d_pin_" + series] = None
+        month: str = self.month_combo.currentText()
+        if not month or not self._pin_strikes:
+            return
+
+        def iv_of(cp: str, strike: int) -> float | None:
+            symbol: str = self._pin_symbol(cp, strike)
+            if live and symbol in live:
+                return live[symbol]
+            return self._pin_db_iv(symbol, lo, end)
+
+        for series, _strike_key, cps in self.PIN_SERIES:
+            strike = self._pin_strikes.get(series)
+            if not strike:
+                continue
+            values = [v for v in (iv_of(cp, strike) for cp in cps) if v]
+            if values:
+                r["pin_" + series] = sum(values) / len(values)
+
+        reference_dt: datetime = (
+            datetime.now(DB_TZ) if self.fixed_ref_check.isChecked() else r["dt"]
+        )
+        pins: dict[str, int] = self._pin_strikes
+        try:
+            p_prev, c_prev, a_prev = self.option_engine.get_prev_day_option_iv(
+                f"nk-{month}", OptionPrevIvType.SAME_STRIKE,
+                pins.get("put", 0), pins.get("call", 0), pins.get("atm", 0),
+                reference_dt,
+            )
+            p2_prev, c2_prev, _ = self.option_engine.get_prev_day_option_iv(
+                f"nk-{month}", OptionPrevIvType.SAME_STRIKE,
+                pins.get("p2", 0), pins.get("c2", 0), pins.get("atm", 0),
+                reference_dt,
+            )
+        except Exception:
+            return
+        for series, prev in (
+            ("atm", a_prev), ("put", p_prev), ("call", c_prev),
+            ("p2", p2_prev), ("c2", c2_prev),
+        ):
+            value = r.get("pin_" + series)
+            if value and prev:
+                r["d_pin_" + series] = value - prev * 100
+
+    def _apply_pinned_all(self, rows: list[dict]) -> None:
+        for i, r in enumerate(rows):
+            lo, end = self._row_window(rows, i)
+            self.apply_pinned(r, lo, end)
+
+    def _prepare_pinned(self, rows: list[dict], reanchor: bool = True) -> None:
+        """行使価格を固定し直し、15分足を読んで全部の足に付ける。"""
+        if reanchor or not self._pin_strikes:
+            self._anchor_pinned(rows)
+        self._load_pinned_iv(rows)
+        self._apply_pinned_all(rows)
+        # 形成中の足（最後の点）はライブ値で上書きする
+        if rows and self.now_end_check.isChecked():
+            live: dict[str, float] = self._live_pin_ivs()
+            if live:
+                lo, end = self._row_window(rows, len(rows) - 1)
+                self.apply_pinned(rows[-1], lo, end, live)
+
+    def _on_pinned_toggled(self, checked: bool) -> None:
+        if checked and self._all_rows:
+            self._prepare_pinned(self._all_rows)
+        self._redraw_only()
 
     # -------------------------------------------------------------- cursor
     def _on_draw(self, event) -> None:
@@ -6205,6 +6460,24 @@ class EntrySignalChart(QtWidgets.QWidget):
             parts.append(f"PUT{k('ps')} {r['put']:5.2f} ({diff_label} {d('d_put')})")
         if self.call_check.isChecked():
             parts.append(f"CALL{k('cs')} {r['call']:5.2f} ({diff_label} {d('d_call')})")
+        # ピン留め線（固定行使価格）: 出している系列だけ
+        pin_lines: list[tuple[str, int, float | None, str]] = []
+        if self.pinned_check.isChecked():
+            for series, name, shown in (
+                ("atm", "ATM", self.atm_check.isChecked()),
+                ("put", "PUT", self.put_check.isChecked()),
+                ("call", "CALL", self.call_check.isChecked()),
+                ("p2", "PUT2", self.d002_put_check.isChecked()),
+                ("c2", "CALL2", self.d002_call_check.isChecked()),
+            ):
+                strike = self._pin_strikes.get(series)
+                if shown and strike:
+                    pin_lines.append(
+                        (name, strike, r.get("pin_" + series), d("d_pin_" + series))
+                    )
+        for name, strike, iv, diff in pin_lines:
+            iv_text: str = "  ---" if iv is None else f"{iv:5.2f}"
+            parts.append(f"{name}固({strike}) {iv_text} ({diff_label} {diff})")
         if self.sigma_check.isChecked() and r.get("d_sigma") is not None:
             parts.append(f"先物σ {r['d_sigma']:+.2f}")
         if self.volume_check.isChecked():
@@ -6240,6 +6513,9 @@ class EntrySignalChart(QtWidgets.QWidget):
             if self.call_check.isChecked():
                 lines.append(f"CALL {k('cs')} {r['call']:6.2f} ({d('d_call')})"
                              + volume_suffix('v_cbv', 'v_csv'))
+            for name, strike, iv, diff in pin_lines:
+                iv_text = "   ---" if iv is None else f"{iv:6.2f}"
+                lines.append(f"{name}固 ({strike}) {iv_text} ({diff})")
             if self.sigma_check.isChecked() and r.get("d_sigma") is not None:
                 lines.append(f"先物σ      {r['d_sigma']:+6.2f}")
             lines.append(f"   {diff_label}"
@@ -6483,6 +6759,11 @@ class EntrySignalChart(QtWidgets.QWidget):
         )
         self.apply_prev_day_diff(last)
         self.apply_volume_delta(last, rows[-2] if len(rows) > 1 else None)
+        # ピン留め線の最後の点: 固定した行使価格のIVをチェーンから直接読む
+        # （行使価格は付け直さない。付け直しは「更新」で）。
+        if self.pinned_check.isChecked() and self._pin_strikes:
+            lo, end = self._row_window(rows, len(rows) - 1)
+            self.apply_pinned(last, lo, end, self._live_pin_ivs())
         self._show(rows)
 
     # -------------------------------------------------------------- render
@@ -6503,6 +6784,8 @@ class EntrySignalChart(QtWidgets.QWidget):
             return
         for r in self._all_rows:
             self.apply_prev_day_diff(r)
+        if self.pinned_check.isChecked():
+            self._prepare_pinned(self._all_rows, reanchor=False)
         self._show(self._all_rows)
 
     def _redraw_only(self, *_args) -> None:
@@ -6523,6 +6806,8 @@ class EntrySignalChart(QtWidgets.QWidget):
         rows: list[dict] = self.build_buckets()
         self._all_rows = rows
         self._tick_dirty = False
+        if self.pinned_check.isChecked():
+            self._prepare_pinned(rows)
         # A pinned start plus a fine 時間足 can run to hundreds of columns;
         # _show keeps the newest 最大本数 so the grid stays readable.
         self._show(rows)
@@ -6838,20 +7123,40 @@ class EntrySignalChart(QtWidgets.QWidget):
         # ATM = WHITE_COLOR, Δ0.1 Put = DOWN_COLOR (cyan), Δ0.1 Call =
         # RED_COLOR. Overlaps are handled by drawing the shortest bar in front
         # and every outline above every fill, not by hue.
+        show_delta: bool = self.delta_lines_check.isChecked()
         specs = [
             (key, color, label)
             for key, color, label, shown in (
-                ("d_atm", "#ffffff", "ATM", self.atm_check.isChecked()),
-                ("d_put", "#4bffff", "PUT Δ0.1", self.put_check.isChecked()),
-                ("d_call", "#ff0000", "CALL Δ0.1", self.call_check.isChecked()),
+                ("d_atm", "#ffffff", "ATM", self.atm_check.isChecked() and show_delta),
+                ("d_put", "#4bffff", "PUT Δ0.1", self.put_check.isChecked() and show_delta),
+                ("d_call", "#ff0000", "CALL Δ0.1", self.call_check.isChecked() and show_delta),
                 ("d_level", "#00ff80", "ATM 面の上下", self.level_check.isChecked()),
-                ("d_p2", "#9b7bff", "PUT Δ0.02", self.d002_put_check.isChecked()),
-                ("d_c2", "#ffa500", "CALL Δ0.02", self.d002_call_check.isChecked()),
-                ("d_sigma", "#ffff00", "先物σ", self.sigma_check.isChecked()),
+                ("d_p2", "#9b7bff", "PUT Δ0.02",
+                 self.d002_put_check.isChecked() and show_delta),
+                ("d_c2", "#ffa500", "CALL Δ0.02",
+                 self.d002_call_check.isChecked() and show_delta),
+                # 高さは d_sigma_y（IVのσ帯の物差し）、数字は d_sigma（σ）
+                ("d_sigma_y", "#ffff00", "先物σ", self.sigma_check.isChecked()),
                 ("d_vi", "#ff40ff", "日経VI", self.vi_check.isChecked()),
             )
             if shown
         ]
+        # ピン留め線（固定行使価格）: 系列の色はデルタ線と同じ、破線＋×で区別。
+        # 棒モードでも線で描く（棒を重ねると読めないため）。
+        pin_specs: list[tuple[str, str, str]] = []
+        if self.pinned_check.isChecked() and self._pin_strikes:
+            for series, color, name, shown in (
+                ("atm", "#ffffff", "ATM", self.atm_check.isChecked()),
+                ("put", "#4bffff", "PUT", self.put_check.isChecked()),
+                ("call", "#ff0000", "CALL", self.call_check.isChecked()),
+                ("p2", "#9b7bff", "PUT2", self.d002_put_check.isChecked()),
+                ("c2", "#ffa500", "CALL2", self.d002_call_check.isChecked()),
+            ):
+                strike = self._pin_strikes.get(series)
+                if shown and strike:
+                    pin_specs.append((
+                        "d_pin_" + series, color, f"{name} ピン(K={strike})"
+                    ))
         fill_alpha: float = self.alpha_spin.value()
         all_values: list[float] = []
 
@@ -6982,6 +7287,32 @@ class EntrySignalChart(QtWidgets.QWidget):
                 linewidths=1.2, linestyles=[b[4] for b in bars], zorder=2.5,
             ))
 
+        # ---- ピン留め線（固定行使価格）
+        # IV時系列チャートのピン留め線と同じ見た目（破線＋×）。銘柄は
+        # 変わらないので、行使価格変更の印は無い。基準固定OFFで基準が
+        # 入れ替わる足では、デルタ線と同じく線を切る。
+        for key, color, _label in pin_specs:
+            xs = []
+            ys = []
+            for i, r in enumerate(rows):
+                if (
+                    not self.fixed_ref_check.isChecked() and i
+                    and r.get("ref") is not None
+                    and rows[i - 1].get("ref") is not None
+                    and r["ref"] != rows[i - 1]["ref"]
+                ):
+                    xs.append(i - 0.5)
+                    ys.append(float("nan"))
+                v = r.get(key)
+                xs.append(i)
+                ys.append(float("nan") if v is None else v)
+                if v is not None:
+                    all_values.append(v)
+            ax_iv.plot(
+                xs, ys, color=color, linewidth=1.3, linestyle="--",
+                marker="x", markersize=3.5, alpha=0.95, zorder=2.7,
+            )
+
         # ---- ATM ±0.5σ, the same band 株価チャート's iv_item draws
         # atm_iv_daily = ATM IV(年率%) / √252 — one day's implied move — and the
         # band is half of it, so it moves with ATM IV instead of being a fixed
@@ -7017,7 +7348,8 @@ class EntrySignalChart(QtWidgets.QWidget):
                 va="center", ha="left", zorder=4,
             )
 
-        ax_iv.axhline(0, color="#888888", linewidth=0.8, zorder=3)
+        # 0の線: 株価チャートの iv_item と同じ黄色の点線
+        ax_iv.axhline(0, color="#ffff00", linewidth=1.0, linestyle=":", zorder=3)
 
         ax_iv.set_axisbelow(True)       # grid stays under the bars
         ax_iv.set_ylabel(f"{diff_label}IV", color="#cccccc", fontsize=10)
@@ -7032,6 +7364,10 @@ class EntrySignalChart(QtWidgets.QWidget):
                 if line_mode else
                 Patch(facecolor=to_rgba(c, fill_alpha), edgecolor=c, label=lab)
                 for _k, c, lab in specs
+            ] + [
+                Line2D([], [], color=c, linewidth=1.3, linestyle="--",
+                       marker="x", markersize=3.5, label=lab)
+                for _k, c, lab in pin_specs
             ],
             loc="upper left", fontsize=8, framealpha=0.6, ncol=4,
             handlelength=1.2, columnspacing=1.0,
@@ -7047,14 +7383,16 @@ class EntrySignalChart(QtWidgets.QWidget):
         # どちらが先行しているかを目で比べられる（単位は σ と IVポイントで
         # 違うが、見比べるための置き方）。開始位置は先物パネルの現在値タグ
         # と同じ、右の目盛りの外。軸の外に出たときは端で止めて矢印を足す。
+        # 高さは d_sigma_y（σ × IVの1σ）なので、IVのσ帯の同じ段に並ぶ。
         iv_sigma: float | None = self.futures_sigma(rows[-1])
-        if iv_sigma is not None:
+        iv_sigma_y: float | None = rows[-1].get("d_sigma_y")
+        if iv_sigma is not None and iv_sigma_y is not None:
             sigma_text: str = f"{iv_sigma:+.2f}"
-            sigma_y: float = iv_sigma
+            sigma_y: float = iv_sigma_y
             iv_y0, iv_y1 = ax_iv.get_ylim()
-            if iv_sigma > iv_y1:
+            if iv_sigma_y > iv_y1:
                 sigma_y, sigma_text = iv_y1, f"↑{sigma_text}"
-            elif iv_sigma < iv_y0:
+            elif iv_sigma_y < iv_y0:
                 sigma_y, sigma_text = iv_y0, f"↓{sigma_text}"
             ax_iv.annotate(
                 sigma_text,
@@ -7071,9 +7409,14 @@ class EntrySignalChart(QtWidgets.QWidget):
         iv_tags: dict = {
             "d_atm": "A", "d_put": "P", "d_call": "C", "d_level": "面",
             "d_p2": "P2", "d_c2": "C2", "d_vi": "VI",
+            # ピン留め線は「固」を付けて区別する
+            "d_pin_atm": "A固", "d_pin_put": "P固", "d_pin_call": "C固",
+            "d_pin_p2": "P2固", "d_pin_c2": "C2固",
         }
         iv_y0, iv_y1 = ax_iv.get_ylim()
-        for value_key, color, _label in specs:
+        for value_key, color, _label in specs + pin_specs:
+            if value_key == "d_sigma_y":
+                continue    # 先物σの札は上で出している（σの値で）
             value = rows[-1].get(value_key)
             if value is None:
                 continue
@@ -7129,8 +7472,10 @@ class EntrySignalChart(QtWidgets.QWidget):
             for i, r in enumerate(rows):
                 if i % label_every and i != n - 1:
                     continue
+                # (高さ, 数字, 色)。先物σだけ高さと数字が違う（数字はσ）。
                 vals = [
-                    (r[key], color) for key, color, _lab in specs
+                    (r[key], r["d_sigma"] if key == "d_sigma_y" else r[key], color)
+                    for key, color, _lab in specs + pin_specs
                     if r.get(key) is not None
                 ]
                 if not vals:
@@ -7142,13 +7487,13 @@ class EntrySignalChart(QtWidgets.QWidget):
                     extremes.append(max(pos, key=lambda t: t[0]))
                 if neg:
                     extremes.append(min(neg, key=lambda t: t[0]))
-                for v, color in extremes:
+                for v, shown_v, color in extremes:
                     ax_iv.text(
-                        i, v + (pad if v > 0 else -pad), f"{v:+.2f}",
+                        i, v + (pad if v > 0 else -pad), f"{shown_v:+.2f}",
                         ha="center", va="bottom" if v > 0 else "top",
                         color=color, fontsize=7.5, zorder=4,
                     )
-        if not specs:
+        if not specs and not pin_specs:
             ax_iv.text(0.5, 0.5, "系列がすべて非表示です",
                        transform=ax_iv.transAxes, ha="center", va="center",
                        color="#6b7280", fontsize=11)
@@ -7287,7 +7632,7 @@ class EntrySignalChart(QtWidgets.QWidget):
                 ("d_call", "cs", "#ff0000", self.call_check.isChecked()),
                 ("d_atm", "as", "#ffffff", self.atm_check.isChecked()),
             )
-            if shown
+            if shown and show_delta
         ]
         for value_key, strike_key, color in roll_specs:
             for i, r in enumerate(rows):
@@ -7366,6 +7711,12 @@ class EntrySignalChart(QtWidgets.QWidget):
                 state += f" / 0.02PUT {_s('d_p2')}"
             if self.d002_call_check.isChecked():
                 state += f" / 0.02CALL {_s('d_c2')}"
+        if pin_specs:
+            state += "　ピン " + " / ".join(
+                f"{lab.split(' ')[0]}{lab[lab.find('('):]} "
+                + ("---" if latest.get(key) is None else f"{latest[key]:+.2f}")
+                for key, _c, lab in pin_specs
+            )
 
         # 先物が 0σ（前日終値）から何σ離れているか。チャートのσのはしごと
         # 同じ式: σ = (現在値 − 前日終値) / (前日終値 × ATM日率IV)。
@@ -11032,6 +11383,8 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         title: str = "損益"
         if greeks_str:
             title += f"    {greeks_str}"
+        if iv_diff is not None:
+            title += f"  IV差:{iv_diff:+.2f}"
         self.pnl_ax.set_title(title)
         # X軸名（原資産価格）は出さない。その行に先物σの値段の札を置く。
         self.pnl_ax.set_ylabel("損益 (千円)")
