@@ -3112,6 +3112,9 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
     # 先物の価格軸を IV の右目盛りの外へずらす量（pt）
     # （IV目盛りの列に IV の札＋最後の差分を出すので、その幅ぶん）
     FUT_AXIS_OFFSET_PT: float = 64.0
+    # IV帯(対数): ATM IV の過去 N セッションの終値を対数で見た平均・標準偏差。
+    LNBAND_COLOR: str = "#b39ddb"   # 薄い紫（先物σの赤・水色と区別）
+    LNBAND_MIN_SESSIONS: int = 10   # これより少ないと帯を出さない
 
     DELTA_TARGETS: list[tuple[str, float, str]] = [
         ("ATM (Δ0.50)", -0.50, "#ffffff"),
@@ -3157,6 +3160,14 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
         self._daily_vi: dict[str, float] = {}
         # 先物の前日終値（読んだ分足のうち一番新しいものの pre_close）。
         self._fut_pre_close: float = 0.0
+        # IV帯(対数): (限月, 本数, 今のセッション日) → 過去セッションの ATM IV 終値(%)。
+        # 終わったセッションの値は変わらないので、1日1回（限月・本数が
+        # 変わったとき）だけ読み直す。
+        self._lnband_key: tuple | None = None
+        self._lnband_hist: list[float] = []
+        # カーソルに z を出すための (μ, s, 本数)。帯が無いときは None。
+        self._cursor_lnband: tuple[float, float, int] | None = None
+        self._cursor_atm_values: list[float] = []
 
         self.init_ui()
         self._load_settings()
@@ -3179,6 +3190,8 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
             "show_futures": self.futures_check.isChecked(),
             "show_current_price": self.current_price_check.isChecked(),
             "show_fut_sigma": self.fut_sigma_check.isChecked(),
+            "show_lnband": self.lnband_check.isChecked(),
+            "lnband_sessions": self.lnband_spin.value(),
             "interval": self.interval_combo.currentText(),
             "auto_refresh": self.auto_refresh_check.isChecked(),
             "refresh_interval": self.refresh_interval_spin.value(),
@@ -3211,12 +3224,16 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
             (self.futures_check, "show_futures", True),
             (self.current_price_check, "show_current_price", True),
             (self.fut_sigma_check, "show_fut_sigma", True),
+            (self.lnband_check, "show_lnband", True),
         ]
         for box, key, default in checks:
             box.blockSignals(True)
             box.setChecked(data.get(key, default))
             box.blockSignals(False)
         self.interval_combo.setCurrentText(data.get("interval", "1H"))
+        self.lnband_spin.blockSignals(True)
+        self.lnband_spin.setValue(data.get("lnband_sessions", 60))
+        self.lnband_spin.blockSignals(False)
         self.refresh_interval_spin.setValue(data.get("refresh_interval", 1))
         # Setting this checked starts the timer via _on_auto_refresh_toggled.
         self.auto_refresh_check.setChecked(data.get("auto_refresh", True))
@@ -3390,6 +3407,27 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
         )
         self.fut_sigma_check.toggled.connect(self.run_analysis)
 
+        # IV帯(対数): IV は対数正規に近い（下は 0 で止まり、上に大きく跳ねる）
+        # ので、ln(ATM IV) の過去 N セッションの平均 μ・標準偏差 s から
+        # exp(μ), exp(μ ± s), exp(μ ± 2s) の横線を引く。上の帯ほど広い。
+        self.lnband_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("IV帯(対数)")
+        self.lnband_check.setChecked(True)
+        self.lnband_check.setToolTip(
+            "ATM IV の過去Nセッション（終値）を対数で見た平均と ±1σ, ±2σ の横線。\n"
+            "IV は対数正規に近いので、上の帯ほど広くなります。\n"
+            "左下に今の ATM IV の z（何σ離れているか）と百分位を出します。\n"
+            "今のセッションは含めません。限月「全て」では出ません。"
+        )
+        self.lnband_check.toggled.connect(self.run_analysis)
+        self.lnband_spin: QtWidgets.QSpinBox = QtWidgets.QSpinBox()
+        self.lnband_spin.setRange(20, 250)
+        self.lnband_spin.setSingleStep(10)
+        self.lnband_spin.setValue(60)
+        self.lnband_spin.setSuffix("日")
+        self.lnband_spin.setFixedWidth(60)
+        self.lnband_spin.setToolTip("IV帯(対数) の参照期間（セッション数）")
+        self.lnband_spin.valueChanged.connect(self.run_analysis)
+
         # Auto-refresh: interval (minutes) + enable checkbox, before 更新 button
         self.refresh_interval_spin: QtWidgets.QSpinBox = QtWidgets.QSpinBox()
         self.refresh_interval_spin.setMinimum(1)
@@ -3438,6 +3476,8 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
         hbox.addWidget(self.futures_check)
         hbox.addWidget(self.current_price_check)
         hbox.addWidget(self.fut_sigma_check)
+        hbox.addWidget(self.lnband_check)
+        hbox.addWidget(self.lnband_spin)
         hbox.addWidget(self.refresh_interval_spin)
         hbox.addWidget(self.auto_refresh_check)
         hbox.addWidget(button)
@@ -3809,6 +3849,49 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
 
         return ohlc
 
+    def _load_atm_iv_history(self, month: str, sessions: int) -> list[float]:
+        """ATM IV（年率%）の、終わったセッションごとの終値を古い順に最大 sessions 本。
+
+        先物分足 nk-{month} に記録された atm_iv の、セッション内で最後の
+        0 でない値を使う（17:00 以降の夜間は翌日のセッション）。今の
+        セッションは含めない（今の値と比べる側なので）。終わったセッションは
+        変わらないので、(限月, 本数, 今のセッション日) が同じ間はキャッシュを返す。
+        """
+        now: datetime = datetime.now(DB_TZ)
+        session_now: datetime = now + timedelta(days=1) if now.hour >= 17 else now
+        session_str: str = session_now.strftime("%Y-%m-%d")
+        key: tuple = (month, sessions, session_str)
+        if key == self._lnband_key:
+            return self._lnband_hist
+
+        # 営業日 → 暦日（週末・祝日の分を足す）
+        start: datetime = now - timedelta(days=int(sessions * 7 / 5) + 14)
+        # 今のセッションの始まり（前日 17:00）より前だけ読む
+        end: datetime = (session_now - timedelta(days=1)).replace(
+            hour=17, minute=0, second=0, microsecond=0
+        ) - timedelta(seconds=1)
+        closes: dict[str, float] = {}
+        for bar in get_database().load_bar_data(
+            symbol=f"nk-{month}", exchange=Exchange.JPX,
+            interval=Interval.MINUTE, start=start, end=end,
+        ):
+            iv = getattr(bar, "atm_iv", None)
+            if not iv or iv <= 0:
+                continue
+            sdt: datetime = (
+                bar.datetime + timedelta(days=1)
+                if bar.datetime.hour >= 17 else bar.datetime
+            )
+            date_key: str = sdt.strftime("%Y-%m-%d")
+            if date_key >= session_str:
+                continue
+            closes[date_key] = iv * 100.0   # 古い順に来るので最後の値が残る
+
+        hist: list[float] = [closes[d] for d in sorted(closes)][-sessions:]
+        self._lnband_key = key
+        self._lnband_hist = hist
+        return hist
+
     def _load_futures_daily_close(
         self, month: str, days: int
     ) -> dict[str, float]:
@@ -4022,10 +4105,18 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
 
         futures_prices: dict[str, float] = {d: v[3] for d, v in futures_ohlc.items()}
 
+        # IV帯(対数) の参照データ（限月「全て」では ATM IV が決まらないので出さない）
+        lnband_hist: list[float] = []
+        if self.lnband_check.isChecked() and futures_month:
+            lnband_hist = self._load_atm_iv_history(
+                futures_month, self.lnband_spin.value()
+            )
+
         delta_selection: str = self.delta_combo.currentText()
         self.update_chart(
             date_labels, series, delta_selection,
             futures_prices, pinned_series, anchor_symbols, futures_ohlc,
+            lnband_hist,
         )
 
     @staticmethod
@@ -4140,6 +4231,7 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
         pinned_series: dict[str, list[float]] | None = None,
         anchor_symbols: dict[str, str] | None = None,
         futures_ohlc: dict[str, tuple[float, float, float, float]] | None = None,
+        lnband_hist: list[float] | None = None,
     ) -> None:
         self.fig.clear()
         if pinned_series is None:
@@ -4478,6 +4570,69 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
 
         # ピン留めの札が無い系列だけ、デルタ線の札を出す。
         iv_axis_tags.extend(delta_tags.values())
+
+        # --- IV帯(対数): ln(ATM IV) の過去 N セッションの μ ± k·s ---------------
+        # 線は exp(μ + k·s)。IV軸は広げず、収まる段だけ描く（先物σと同じ）。
+        # 名前と値は右端の内側（先物σの名前は左端なので重ならない）。
+        self._cursor_lnband = None
+        hist_arr = np.array(lnband_hist or [], dtype=float)
+        hist_arr = hist_arr[hist_arr > 0]
+        if hist_arr.size >= self.LNBAND_MIN_SESSIONS:
+            ln_hist = np.log(hist_arr)
+            mu: float = float(ln_hist.mean())
+            sd: float = float(ln_hist.std(ddof=1))
+            if sd > 0:
+                self._cursor_lnband = (mu, sd, int(hist_arr.size))
+                y_lo, y_hi = ax.get_ylim()
+                band_trans = ax.get_yaxis_transform()   # x = 軸の割合, y = IV
+                for k, style, width, alpha in (
+                    (0.0, ":", 1.2, 0.95),
+                    (1.0, "--", 1.0, 0.8),
+                    (-1.0, "--", 1.0, 0.8),
+                    (2.0, (0, (2, 4)), 0.9, 0.6),
+                    (-2.0, (0, (2, 4)), 0.9, 0.6),
+                ):
+                    level: float = math.exp(mu + k * sd)
+                    if not (y_lo <= level <= y_hi):
+                        continue
+                    ax.axhline(
+                        level, color=self.LNBAND_COLOR, linestyle=style,
+                        linewidth=width, alpha=alpha, zorder=1.5,
+                    )
+                    name: str = "μ" if k == 0 else f"{k:+.0f}σ"
+                    ax.text(
+                        0.995, level, f"{name} {level:.1f}",
+                        transform=band_trans, ha="right", va="bottom",
+                        fontsize=8, color=self.LNBAND_COLOR, zorder=7,
+                        bbox=dict(boxstyle="square,pad=0.1", fc="black",
+                                  alpha=0.6, ec="none"),
+                    )
+                ax.set_ylim(y_lo, y_hi)     # 帯で IV軸を広げない
+
+                # 今の ATM IV（ATM 線の最後の値。無ければ ATM ピン留め）の
+                # z と百分位を左下に。ATM 線を隠していても読めるよう値も出す。
+                atm_cur: float | None = None
+                for src in (series.get(atm_label), pinned_series.get(atm_label)):
+                    last = _last_valid(src or [])
+                    if last is not None and last[1] > 0:
+                        atm_cur = last[1]
+                        break
+                if atm_cur is not None:
+                    z: float = (math.log(atm_cur) - mu) / sd
+                    pct: float = float((hist_arr < atm_cur).mean() * 100.0)
+                    z_color: str = (
+                        "#ff4b4b" if z >= 1.0 else "#4bffff" if z <= -1.0
+                        else "#ffffff"
+                    )
+                    ax.text(
+                        0.01, 0.02,
+                        f"ATM {atm_cur:.1f}  z {z:+.2f}  百分位 {pct:.0f}%"
+                        f"  （{hist_arr.size}日 μ {math.exp(mu):.1f}）",
+                        transform=ax.transAxes, ha="left", va="bottom",
+                        fontsize=9, fontweight="bold", color=z_color, zorder=9,
+                        bbox=dict(boxstyle="round,pad=0.3", fc="#101418",
+                                  ec=self.LNBAND_COLOR, alpha=0.9),
+                    )
 
         ax.legend(loc="upper left", fontsize=8, framealpha=0.7)
         ax.grid(True, alpha=0.3)
@@ -4901,6 +5056,11 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
             self._cursor_series["ATM 面の上下"] = level_values
         if vi_values:
             self._cursor_series["日経VI"] = vi_values
+        # ATM を隠していてもカーソルの z は出す（ATM 線、無ければピン留め）
+        self._cursor_atm_values = [
+            v if not np.isnan(v) else 0.0
+            for v in (series.get(atm_label) or pinned_series.get(atm_label) or [])
+        ]
         self._cursor_skew_series = {
             label: skew_series[label]
             for label, _, _ in skew_targets
@@ -5052,6 +5212,14 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
         vi_vals = self._cursor_series.get("日経VI", [])
         if ix < len(vi_vals) and not np.isnan(vi_vals[ix]):
             lines.append(f"日経VI: {vi_vals[ix]:.1f}")
+
+        # IV帯(対数) が出ているとき、その足の ATM IV が何σか
+        if self._cursor_lnband is not None:
+            mu, sd, n_hist = self._cursor_lnband
+            atm_vals = self._cursor_atm_values
+            if ix < len(atm_vals) and atm_vals[ix] > 0:
+                z = (math.log(atm_vals[ix]) - mu) / sd
+                lines.append(f"ATM z({n_hist}日): {z:+.2f}")
 
         # Pinned (strike-anchored) IV values
         if getattr(self, "_cursor_pinned_series", None):
