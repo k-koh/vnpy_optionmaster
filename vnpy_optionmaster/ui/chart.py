@@ -3113,7 +3113,9 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
     # （IV目盛りの列に IV の札＋最後の差分を出すので、その幅ぶん）
     FUT_AXIS_OFFSET_PT: float = 64.0
     # IV帯(対数): ATM IV の過去 N セッションの終値を対数で見た平均・標準偏差。
-    LNBAND_COLOR: str = "#b39ddb"   # 薄い紫（先物σの赤・水色と区別）
+    # ほぼ白。黒地ではっきり見える（以前の薄い紫は見えにくかった）。
+    # ATM 線（実線の純白）とは、破線・点線であることと少し落とした明るさで区別する。
+    LNBAND_COLOR: str = "#e8e8e8"
     LNBAND_MIN_SESSIONS: int = 10   # これより少ないと帯を出さない
 
     DELTA_TARGETS: list[tuple[str, float, str]] = [
@@ -4585,12 +4587,13 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
                 self._cursor_lnband = (mu, sd, int(hist_arr.size))
                 y_lo, y_hi = ax.get_ylim()
                 band_trans = ax.get_yaxis_transform()   # x = 軸の割合, y = IV
+                # 太め・ほぼ不透明にして、IVの線に埋もれないようにする
                 for k, style, width, alpha in (
-                    (0.0, ":", 1.2, 0.95),
-                    (1.0, "--", 1.0, 0.8),
-                    (-1.0, "--", 1.0, 0.8),
-                    (2.0, (0, (2, 4)), 0.9, 0.6),
-                    (-2.0, (0, (2, 4)), 0.9, 0.6),
+                    (0.0, (0, (1, 2)), 2.0, 1.0),
+                    (1.0, "--", 1.6, 0.95),
+                    (-1.0, "--", 1.6, 0.95),
+                    (2.0, (0, (4, 3)), 1.3, 0.85),
+                    (-2.0, (0, (4, 3)), 1.3, 0.85),
                 ):
                     level: float = math.exp(mu + k * sd)
                     if not (y_lo <= level <= y_hi):
@@ -4599,13 +4602,20 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
                         level, color=self.LNBAND_COLOR, linestyle=style,
                         linewidth=width, alpha=alpha, zorder=1.5,
                     )
+                    # 値は右の IV目盛りの列に札で出す（減衰の札と同じ見た目:
+                    # 黒地に色の枠）。グラフ内には段の名前だけ残す。
+                    if len(x):
+                        iv_axis_tags.append(
+                            (float(x[-1]), level, self.LNBAND_COLOR, None, True)
+                        )
                     name: str = "μ" if k == 0 else f"{k:+.0f}σ"
                     ax.text(
-                        0.995, level, f"{name} {level:.1f}",
+                        0.995, level, name,
                         transform=band_trans, ha="right", va="bottom",
-                        fontsize=8, color=self.LNBAND_COLOR, zorder=7,
+                        fontsize=8, fontweight="bold",
+                        color=self.LNBAND_COLOR, zorder=7,
                         bbox=dict(boxstyle="square,pad=0.1", fc="black",
-                                  alpha=0.6, ec="none"),
+                                  alpha=0.8, ec="none"),
                     )
                 ax.set_ylim(y_lo, y_hi)     # 帯で IV軸を広げない
 
@@ -6485,12 +6495,27 @@ class EntrySignalChart(QtWidgets.QWidget):
             self._anchor_pinned(rows)
         self._load_pinned_iv(rows)
         self._apply_pinned_all(rows)
-        # 形成中の足（最後の点）はライブ値で上書きする
-        if rows and self.now_end_check.isChecked():
+        # 形成中の足（最後の点）はライブ値で上書きする。休場中・週末は
+        # 形成中の足が無いので、DBの値のまま（株価チャットの iv_item と同じ）。
+        if self._is_live_row(rows):
             live: dict[str, float] = self._live_pin_ivs()
             if live:
                 lo, end = self._row_window(rows, len(rows) - 1)
                 self.apply_pinned(rows[-1], lo, end, live)
+
+    def _is_live_row(self, rows: list[dict]) -> bool:
+        """最後の足が形成中か（終了＝現在、立会中、足の終わりがまだ来ていない）。
+
+        株価チャットの iv_item._is_live_bar と同じ判定。休場中（06:00〜08:45、
+        15:45〜17:00、週末、祝日の休場モード）は形成中の足が無いので、
+        チェーンのライブ値で最後の点を描き直さない。
+        """
+        if not rows or not self.now_end_check.isChecked():
+            return False
+        if not self._market_open():
+            return False
+        _lo, end = self._row_window(rows, len(rows) - 1)
+        return end > datetime.now(DB_TZ)
 
     def _on_pinned_toggled(self, checked: bool) -> None:
         if checked and self._all_rows:
@@ -6841,6 +6866,9 @@ class EntrySignalChart(QtWidgets.QWidget):
         if not self._tick_dirty or not self.isVisible():
             return
         self._tick_dirty = False
+        # 引け直前のティックが、引け後の描き直しで最後の点を作らないように
+        if not self._market_open():
+            return
 
         rows: list[dict] = self._all_rows
         if not rows or not self._tick_price:
