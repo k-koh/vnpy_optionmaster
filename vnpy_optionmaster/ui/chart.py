@@ -8042,6 +8042,15 @@ class PointFigureChart(QtWidgets.QWidget):
         )
         self.date_check.toggled.connect(self._redraw_only)
 
+        # 週の区切り: 新しい週（月曜始まり）に入った最初の列の手前に縦線。
+        self.week_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("週線")
+        self.week_check.setChecked(True)
+        self.week_check.setToolTip(
+            "新しい週（月曜始まり）に入った最初の列の手前に縦線を引き、\n"
+            "上にその週の月曜の日付を出します。金曜の夜間は前の週のうちです。"
+        )
+        self.week_check.toggled.connect(self._redraw_only)
+
         # 45度線: 直近の底／天井から引く、点数図の標準のトレンドライン。
         self.trend_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("45度線")
         self.trend_check.setChecked(True)
@@ -8092,6 +8101,7 @@ class PointFigureChart(QtWidgets.QWidget):
         hbox.addWidget(QtWidgets.QLabel("期間"))
         hbox.addWidget(self.days_spin)
         hbox.addWidget(self.date_check)
+        hbox.addWidget(self.week_check)
         hbox.addWidget(self.trend_check)
         hbox.addWidget(self.sigma_check)
         hbox.addWidget(self.cursor_check)
@@ -8127,6 +8137,7 @@ class PointFigureChart(QtWidgets.QWidget):
             "reversal": self.reversal_spin.value(),
             "days": self.days_spin.value(),
             "show_date": self.date_check.isChecked(),
+            "show_week": self.week_check.isChecked(),
             "show_trend": self.trend_check.isChecked(),
             "show_sigma": self.sigma_check.isChecked(),
             "show_cursor": self.cursor_check.isChecked(),
@@ -8148,6 +8159,7 @@ class PointFigureChart(QtWidgets.QWidget):
         self.reversal_spin.setValue(data.get("reversal", 3))
         self.days_spin.setValue(data.get("days", 30))
         self.date_check.setChecked(data.get("show_date", True))
+        self.week_check.setChecked(data.get("show_week", True))
         self.trend_check.setChecked(data.get("show_trend", True))
         self.sigma_check.setChecked(data.get("show_sigma", True))
         self.cursor_check.setChecked(data.get("show_cursor", True))
@@ -8348,7 +8360,8 @@ class PointFigureChart(QtWidgets.QWidget):
         signature: tuple = (
             box, reversal, truncated, len(columns),
             tuple((c["up"], c["top"], c["bottom"]) for c in columns[-2:]),
-            self.date_check.isChecked(), self.trend_check.isChecked(),
+            self.date_check.isChecked(), self.week_check.isChecked(),
+            self.trend_check.isChecked(),
             self.sigma_check.isChecked(), self._sigma_base, self._sigma_daily,
         )
         if columns and signature == self._signature and self._price_line is not None:
@@ -8457,6 +8470,29 @@ class PointFigureChart(QtWidgets.QWidget):
                 # その列の、その日が始まった側の端に置く
                 row: int = c["bottom"] if c["up"] else c["top"]
                 date_marks[(i, row)] = f"{day.day}"
+
+        # ---- 週の区切り（新しい週に入った最初の列の手前）
+        # 週は月曜始まりの暦の週。金曜夜間（土曜の未明まで）は前の週に入る
+        # ので、線は週末の休みのところに来る。列は時刻の幅を持たないので、
+        # 週をまたいで伸びた列があれば、その次の列の手前になる。
+        if self.week_check.isChecked():
+            prev_week = None
+            for i, c in enumerate(columns):
+                day = c["start"].date()
+                week = day - timedelta(days=day.weekday())
+                if prev_week is not None and week != prev_week:
+                    ax.axvline(
+                        i - 0.5, color="#8899aa", linewidth=0.9,
+                        linestyle=":", alpha=0.7, zorder=1.5,
+                    )
+                    ax.annotate(
+                        f"{week:%m/%d}〜",
+                        xy=(i - 0.5, 1.0), xycoords=ax.get_xaxis_transform(),
+                        xytext=(3, -3), textcoords="offset points",
+                        color="#8899aa", fontsize=7.5, va="top", ha="left",
+                        zorder=4,
+                    )
+                prev_week = week
 
         # ---- × と ○
         # 文字で描くと列が増えたときに重くなるので、× は2本の線をまとめて、
