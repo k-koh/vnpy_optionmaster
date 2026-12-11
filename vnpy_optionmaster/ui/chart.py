@@ -7544,8 +7544,9 @@ class EntrySignalChart(QtWidgets.QWidget):
                 va="center", ha="left", zorder=4,
             )
 
-        # 0の線: 株価チャートの iv_item と同じ黄色の点線
-        ax_iv.axhline(0, color="#ffff00", linewidth=1.0, linestyle=":", zorder=3)
+        # 0の線: 株価チャートの iv_item と同じ灰色の実線。棒・線（zorder 2.5〜2.7）
+        # の上に重ね、Δ0.02 C の黄やσの白い破線と見分けがつくようにする。
+        ax_iv.axhline(0, color="#aaaaaa", linewidth=1.5, linestyle="-", zorder=2.8)
 
         ax_iv.set_axisbelow(True)       # grid stays under the bars
         ax_iv.set_ylabel(f"{diff_label}IV", color="#cccccc", fontsize=10)
