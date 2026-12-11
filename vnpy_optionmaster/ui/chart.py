@@ -7977,7 +7977,10 @@ class PointFigureChart(QtWidgets.QWidget):
         self._price_tag = None
         self._box: float = 100.0            # 実際に描いた枠（カーソル表示用）
         self._axes = None
+        self._vi_axes = None                # 日経VIを重ねる軸（twinx、目盛りは左）
+        self._vi_tag = None
         self._tick_price: float = 0.0
+        self._tick_vi: float = 0.0
         self._tick_dirty: bool = False
         self._cursor_v = None
         self._cursor_h = None
@@ -8075,6 +8078,17 @@ class PointFigureChart(QtWidgets.QWidget):
         )
         self.sigma_check.toggled.connect(self._redraw_only)
 
+        # 日経VI: 列ごとの日経VI（その列の終わりの値）を同じ図に重ねる。
+        self.vi_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("日経VI")
+        self.vi_check.setChecked(True)
+        self.vi_check.setToolTip(
+            "先物分足に記録された日経VI（n225_vi）を、同じ図に列ごとに重ねます。\n"
+            "目盛りは左（右は先物の値段）。\n"
+            "点数図には時間の軸が無いので、1列に1点（その列が終わった時点の値）。\n"
+            "カーソルでは、その列の始まり → 終わりの日経VIを出します。"
+        )
+        self.vi_check.toggled.connect(self._redraw_only)
+
         self.cursor_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("カーソル")
         self.cursor_check.setChecked(True)
         self.cursor_check.toggled.connect(self._on_cursor_toggled)
@@ -8105,6 +8119,7 @@ class PointFigureChart(QtWidgets.QWidget):
         hbox.addWidget(self.week_check)
         hbox.addWidget(self.trend_check)
         hbox.addWidget(self.sigma_check)
+        hbox.addWidget(self.vi_check)
         hbox.addWidget(self.cursor_check)
         hbox.addWidget(self.tick_check)
         hbox.addWidget(self.refresh_button)
@@ -8141,6 +8156,7 @@ class PointFigureChart(QtWidgets.QWidget):
             "show_week": self.week_check.isChecked(),
             "show_trend": self.trend_check.isChecked(),
             "show_sigma": self.sigma_check.isChecked(),
+            "show_vi": self.vi_check.isChecked(),
             "show_cursor": self.cursor_check.isChecked(),
             "tick_update": self.tick_check.isChecked(),
         })
@@ -8163,6 +8179,7 @@ class PointFigureChart(QtWidgets.QWidget):
         self.week_check.setChecked(data.get("show_week", True))
         self.trend_check.setChecked(data.get("show_trend", True))
         self.sigma_check.setChecked(data.get("show_sigma", True))
+        self.vi_check.setChecked(data.get("show_vi", True))
         self.cursor_check.setChecked(data.get("show_cursor", True))
         self.tick_check.setChecked(data.get("tick_update", True))
 
@@ -8196,6 +8213,10 @@ class PointFigureChart(QtWidgets.QWidget):
         if price:
             self._tick_price = price
             self._tick_dirty = True
+        vi: float = getattr(tick, "n225_vi", 0) or 0.0
+        if vi and vi != self._tick_vi:
+            self._tick_vi = vi
+            self._tick_dirty = True
 
     def _on_live_timer(self) -> None:
         if self._tick_dirty:
@@ -8207,7 +8228,9 @@ class PointFigureChart(QtWidgets.QWidget):
 
     # -------------------------------------------------------------- データ
     def load_prices(self) -> list:
-        """(時刻, 高値, 安値) の並び。最後にその場のティックを足す。
+        """(時刻, 高値, 安値, 日経VI) の並び。最後にその場のティックを足す。
+
+        日経VIは分足に記録された n225_vi（%単位）。無い足は 0。
 
         30日ぶんの1分足はDBから読むだけで1.4秒かかる。Tick更新で毎秒これを
         走らせるとCPUを食い続けるので、一度読んだぶんは持ち続けて、2回目から
@@ -8238,7 +8261,10 @@ class PointFigureChart(QtWidgets.QWidget):
         )
         for bar in bars:
             if bar.high_price and bar.low_price:
-                self._points.append((bar.datetime, bar.high_price, bar.low_price))
+                self._points.append((
+                    bar.datetime, bar.high_price, bar.low_price,
+                    getattr(bar, "n225_vi", 0) or 0.0,
+                ))
             # σの基準は一番新しい足のもの（＝今のセッションの前日終値）。
             # 新しい足が無い回は、前に拾った値をそのまま使う。
             if bar.pre_close and bar.atm_iv:
@@ -8249,7 +8275,9 @@ class PointFigureChart(QtWidgets.QWidget):
             self._points = [p for p in self._points if p[0] >= start]
 
         if self.tick_check.isChecked() and self._tick_price:
-            return self._points + [(end, self._tick_price, self._tick_price)]
+            return self._points + [
+                (end, self._tick_price, self._tick_price, self._tick_vi)
+            ]
         return self._points
 
     @staticmethod
@@ -8261,7 +8289,10 @@ class PointFigureChart(QtWidgets.QWidget):
         その逆）。1本の足で伸びと転換の両方は起こさない。
 
         返すのは {"up": 上げか, "top": 一番上の箱, "bottom": 一番下の箱,
-        "start": その列が始まった時刻, "end": 最後に伸びた時刻} の並び。
+        "start": その列が始まった時刻, "end": 最後に伸びた時刻,
+        "vi_start": 列が始まったときの日経VI, "vi_end": その列のあいだで
+        最後に見た日経VI（次の列に移る直前の値）} の並び。日経VIが
+        記録されていない足しか無ければ 0。
         """
         if not points or box <= 0:
             return []
@@ -8272,14 +8303,16 @@ class PointFigureChart(QtWidgets.QWidget):
         columns: list = []
         current: dict | None = None
 
-        for dt, high, low in points:
+        for dt, high, low, *rest in points:
+            vi: float = (rest[0] if rest else 0.0) or 0.0
             hi_ix: int = index(high)
             lo_ix: int = index(low)
 
             if current is None:
                 # 最初の列は上げとして置き、転換が来たらそこで切り替わる
                 current = {"up": True, "top": hi_ix, "bottom": hi_ix,
-                           "start": dt, "end": dt}
+                           "start": dt, "end": dt,
+                           "vi_start": vi, "vi_end": vi}
                 columns.append(current)
                 continue
 
@@ -8289,16 +8322,26 @@ class PointFigureChart(QtWidgets.QWidget):
                     current["end"] = dt
                 elif lo_ix <= current["top"] - reversal:
                     current = {"up": False, "top": current["top"] - 1,
-                               "bottom": lo_ix, "start": dt, "end": dt}
+                               "bottom": lo_ix, "start": dt, "end": dt,
+                               "vi_start": vi, "vi_end": vi}
                     columns.append(current)
+                    continue
             else:
                 if lo_ix < current["bottom"]:
                     current["bottom"] = lo_ix
                     current["end"] = dt
                 elif hi_ix >= current["bottom"] + reversal:
                     current = {"up": True, "bottom": current["bottom"] + 1,
-                               "top": hi_ix, "start": dt, "end": dt}
+                               "top": hi_ix, "start": dt, "end": dt,
+                               "vi_start": vi, "vi_end": vi}
                     columns.append(current)
+                    continue
+
+            # 伸びても伸びなくても、列が続いているあいだの日経VIは追う
+            if vi:
+                current["vi_end"] = vi
+                if not current["vi_start"]:
+                    current["vi_start"] = vi
 
         # 1箱も積めなかった列は図にならないので落とす
         return [c for c in columns if c["top"] >= c["bottom"]]
@@ -8364,6 +8407,10 @@ class PointFigureChart(QtWidgets.QWidget):
             self.date_check.isChecked(), self.week_check.isChecked(),
             self.trend_check.isChecked(),
             self.sigma_check.isChecked(), self._sigma_base, self._sigma_daily,
+            # 日経VIの線は一番右の点だけが動く。細かい揺れで毎回0.3秒の
+            # 描き直しをしないよう 0.1 刻みで見る（札は別に毎回貼り替える）。
+            self.vi_check.isChecked(),
+            round(columns[-1]["vi_end"], 1) if columns else 0.0,
         )
         if columns and signature == self._signature and self._price_line is not None:
             self._update_price_overlay(columns[-1], box)
@@ -8415,6 +8462,11 @@ class PointFigureChart(QtWidgets.QWidget):
         self._price_tag.set_text(f"{price:,.0f}")
         self._price_tag.xy = (1.0, price / box)
         self._price_tag.get_bbox_patch().set_facecolor(color)
+        if self._vi_tag is not None:
+            vi: float = self._tick_vi or last_column["vi_end"]
+            if vi:
+                self._vi_tag.set_text(f"{vi:.2f}")
+                self._vi_tag.xy = (1.0, vi)
         self._blit_overlay()
 
     def _draw(
@@ -8423,11 +8475,16 @@ class PointFigureChart(QtWidgets.QWidget):
         self.fig.clear()
         self._cursor_v = self._cursor_h = self._cursor_tag = None
         self._price_line = self._price_tag = None
+        self._vi_axes = self._vi_tag = None
         self._background = None
 
         w_px: float = max(1.0, self.fig.get_size_inches()[0] * self.fig.dpi)
         h_px: float = max(1.0, self.fig.get_size_inches()[1] * self.fig.dpi)
-        left: float = min(0.04, 12.0 / w_px)
+        # 日経VIは同じ図に重ね、目盛りは左に出す。日経VIが1点も無ければ出さない。
+        show_vi: bool = self.vi_check.isChecked() and any(
+            c["vi_end"] for c in columns
+        )
+        left: float = min(0.08, 52.0 / w_px) if show_vi else min(0.04, 12.0 / w_px)
         bottom_m: float = min(0.10, 30.0 / h_px)
         ax = self.fig.add_axes([
             left, bottom_m,
@@ -8622,6 +8679,13 @@ class PointFigureChart(QtWidgets.QWidget):
         for spine in ("top", "left"):
             ax.spines[spine].set_visible(False)
 
+        if show_vi:
+            self._vi_axes = ax.twinx()
+            # twinx は元の軸の目盛りを左へ移すので、先物の値段を右に戻す
+            ax.yaxis.tick_right()
+            ax.tick_params(labelright=True, labelleft=False, left=False)
+            self._draw_vi(self._vi_axes, columns)
+
         ax.set_title(
             f"nk-{self.month_combo.currentText()}   枠 {box:,.0f}円 × 転換 {reversal}枠"
             f"   {n}列" + ("（古い列は省略）" if truncated else ""),
@@ -8632,6 +8696,51 @@ class PointFigureChart(QtWidgets.QWidget):
 
         self.canvas.draw()
         self._blit_overlay()        # 現在値は animated なので別に重ねる
+
+    def _draw_vi(self, vi_ax, columns: list) -> None:
+        """列ごとの日経VI（その列の終わりの値）を、同じ図に重ねて描く。
+
+        vi_ax は先物の図の twinx。X は同じ列の番号で、Y だけ日経VIの目盛り
+        （左側）。日経VIが無い列は線を切る。×／○ の邪魔をしないよう細く
+        半透明にする。今の値は左の目盛り列に札で出す（ティックで貼り替える）。
+        """
+        vi_color: str = IVTimeSeriesChart.VI_COLOR      # IV推移の日経VIと同じピンク
+        xs: list = list(range(len(columns)))
+        ys: list = [c["vi_end"] if c["vi_end"] else float("nan") for c in columns]
+        vi_ax.plot(
+            xs, ys, color=vi_color, linewidth=1.3, alpha=0.75,
+            marker="o", markersize=2.5, zorder=2,
+        )
+
+        valid: list = [v for v in ys if v == v]
+        lo, hi = min(valid), max(valid)
+        pad: float = max(0.5, (hi - lo) * 0.08)
+        vi_ax.set_ylim(lo - pad, hi + pad)
+
+        # 目盛りは左（右は先物の値段）
+        vi_ax.yaxis.tick_left()
+        vi_ax.yaxis.set_label_position("left")
+        vi_ax.set_ylabel("日経VI", color=vi_color, fontsize=10)
+        vi_ax.yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(8))
+        vi_ax.tick_params(
+            labelsize=8, labelleft=True, labelright=False,
+            colors=vi_color, right=False,
+        )
+        vi_ax.set_xticks([])
+        for spine in ("top", "right"):
+            vi_ax.spines[spine].set_visible(False)
+        vi_ax.spines["left"].set_color(vi_color)
+        vi_ax.spines["left"].set_alpha(0.5)
+
+        last_vi: float = self._tick_vi or columns[-1]["vi_end"] or valid[-1]
+        self._vi_tag = vi_ax.annotate(
+            f"{last_vi:.2f}",
+            xy=(0.0, last_vi), xycoords=vi_ax.get_yaxis_transform(),
+            xytext=(-3, 0), textcoords="offset points",
+            ha="right", va="center", color="#101418", fontsize=8.5,
+            bbox=dict(boxstyle="square,pad=0.25", fc=vi_color, ec="none"),
+            annotation_clip=False, animated=True, zorder=6,
+        )
 
     # -------------------------------------------------------------- カーソル
     def _on_draw(self, _event) -> None:
@@ -8663,17 +8772,21 @@ class PointFigureChart(QtWidgets.QWidget):
         ax = self._axes
         if (
             ax is None or not self.cursor_check.isChecked()
-            or event.inaxes is not ax or event.xdata is None
-            or event.ydata is None or not self._columns
+            or event.inaxes is None
+            or event.inaxes not in (ax, self._vi_axes)
+            or not self._columns
         ):
             return
+        # 日経VIを重ねている（twinx）と、イベントは上に載った日経VIの軸に
+        # 来て ydata も日経VIの単位になる。先物の図の座標に引き直す。
+        xdata, ydata = ax.transData.inverted().transform((event.x, event.y))
         if self._cursor_v is None:
             self._init_cursor(ax)
 
-        ix: int = max(0, min(len(self._columns) - 1, int(round(event.xdata))))
+        ix: int = max(0, min(len(self._columns) - 1, int(round(xdata))))
         column = self._columns[ix]
         box: float = self._box
-        row: int = int(math.floor(event.ydata))      # その高さが入る箱
+        row: int = int(math.floor(ydata))      # その高さが入る箱
 
         self._cursor_v.set_xdata([ix, ix])
         self._cursor_h.set_ydata([row + 0.5, row + 0.5])
@@ -8684,8 +8797,14 @@ class PointFigureChart(QtWidgets.QWidget):
             f"列  {column['bottom'] * box:,.0f} 〜 {(column['top'] + 1) * box:,.0f}",
             f"箱  {row * box:,.0f} 〜 {(row + 1) * box:,.0f}",
         ]
+        if column["vi_end"]:
+            vi_start: float = column["vi_start"] or column["vi_end"]
+            lines.append(
+                f"日経VI  {vi_start:.2f} → {column['vi_end']:.2f}"
+                f"（{column['vi_end'] - vi_start:+.2f}）"
+            )
         x0, x1 = ax.get_xlim()
-        on_right: bool = event.xdata > x0 + (x1 - x0) * 0.8
+        on_right: bool = xdata > x0 + (x1 - x0) * 0.8
         self._cursor_tag.set_ha("right" if on_right else "left")
         self._cursor_tag.set_position((
             ix + (-0.6 if on_right else 0.6), ax.get_ylim()[1] - 0.4
@@ -8712,11 +8831,11 @@ class PointFigureChart(QtWidgets.QWidget):
             return
         self.canvas.restore_region(self._background)
         for artist in (
-            self._price_line, self._price_tag,
+            self._price_line, self._price_tag, self._vi_tag,
             self._cursor_v, self._cursor_h, self._cursor_tag,
         ):
             if artist is not None and artist.get_visible():
-                self._axes.draw_artist(artist)
+                artist.axes.draw_artist(artist)     # 日経VIの札は twinx の上
         self.canvas.blit(self.fig.bbox)
 
 
