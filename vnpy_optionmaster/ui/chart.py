@@ -443,7 +443,7 @@ class OptionVolatilityChart(QtWidgets.QWidget):
         # Δ値 / IV / 価格 / 売買差 for the strike above and below each Δ0.1
         # strike — the next candidates when the Δ0.1 one is not tradable.
         self.eris_neighbor_labels: dict[str, list[pg.TextItem]] = {}
-        # Δ0.1 / Δ0.02 の線のラベルと、作ったときの高さ（0〜1）。
+        # Δ0.1 / Δ0.15P/0.08C の線のラベルと、作ったときの高さ（0〜1）。
         # 重なりを避けて持ち上げるとき、毎回ここから計算し直す
         # （前回ずらした位置からさらにずらすと、際限なく上がっていく）。
         self.strike_label_anchors: list[tuple[str, object, float]] = []
@@ -809,7 +809,7 @@ class OptionVolatilityChart(QtWidgets.QWidget):
     def _layout_impv_labels(self) -> None:
         """IVカーブの数字が重ならないように、上へ逃がす。
 
-        コール側はカーブが寝ているので、Δ0.1 / Δ0.02 の線のラベルも、隣の
+        コール側はカーブが寝ているので、Δ0.1 / Δ0.15P/0.08C の線のラベルも、隣の
         行使価格に付けた数字も、2限月ぶんが同じ高さに並ぶ。ラベルの横幅は
         行使価格にして4本ぶんほどあるため、そのままだと必ず重なる。
 
@@ -1103,14 +1103,14 @@ class OptionVolatilityChart(QtWidgets.QWidget):
             angle=90,
             movable=False,
             pen=p_line_pen,
-            label="プットΔ0.02",
+            label="プットΔ0.15",
             labelOpts={'position': max(0.05, 0.92 - label_shift), 'color': color, 'fill': (200,200,200,50), 'movable': False}
         )
         self.delta002_c_strike_lines[chain_symbol] = pg.InfiniteLine(
             angle=90,
             movable=False,
             pen=c_line_pen,
-            label="コールΔ0.02",
+            label="コールΔ0.08",
             labelOpts={'position': max(0.05, 0.92 - label_shift), 'color': color, 'fill': (200,200,200,50), 'movable': False}
         )
 
@@ -5138,11 +5138,20 @@ class EntrySignalChart(QtWidgets.QWidget):
     # ピクセルで止めるので、窓を縦に広げると先物とIVだけが伸びる。
     FUTURES_PANEL_SHARE: float = 586.0 / (586.0 + 417.0)
     VOLUME_PANEL_PX: float = 52.0
+    # 先物 : 前日比IV の高さの比の選択肢。標準（上の比）から、IVを高く・
+    # 先物を低くする向きに段階を用意する。（表示名, 先物の取り分）
+    PANEL_RATIOS: list[tuple[str, float]] = [
+        ("標準 58:42", FUTURES_PANEL_SHARE),
+        ("50:50", 0.50),
+        ("45:55", 0.45),
+        ("40:60", 0.40),
+        ("35:65", 0.35),
+        ("30:70", 0.30),
+    ]
 
     INTERVALS: list[tuple[str, int]] = [
-        ("1m", 1), ("3m", 3), ("5m", 5), ("10m", 10), ("15m", 15), ("20m", 20),
-        ("30m", 30), ("1h", 60), ("2h", 120), ("4h", 240), ("8h", 480),
-        ("1d", 1440)
+        ("1m", 1), ("5m", 5), ("15m", 15), ("30m", 30),
+        ("1h", 60), ("2h", 120), ("4h", 240)
     ]
 
     # 日足の区切り。株価チャートの BarGenerator に合わせて 15:45 の引けで
@@ -5158,6 +5167,10 @@ class EntrySignalChart(QtWidgets.QWidget):
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 20, 25, 30, 40, 50, 60, 70,
         80, 90
     )
+    # 時間足を選んだときに自動で合わせるセッション数（無い時間足は変えない）
+    SESSIONS_BY_INTERVAL: dict[str, int] = {
+        "1m": 2, "5m": 3, "15m": 5, "30m": 10, "1h": 16
+    }
 
     # Ticks arrive many times per second; the chart repaints at most this often.
     LIVE_REDRAW_MS: int = 1000
@@ -5205,7 +5218,7 @@ class EntrySignalChart(QtWidgets.QWidget):
         self._background = None
 
         # ピン留め線（固定行使価格）。IV時系列チャートと同じく、最新の足の
-        # 行使価格（ATM / Δ0.1 / Δ0.02）に固定して、その銘柄のIVを追う。
+        # 行使価格（ATM / Δ0.1 / Δ0.15P/0.08C）に固定して、その銘柄のIVを追う。
         #   _pin_strikes : 系列 → 固定した行使価格（更新/読み直しで付け直す）
         #   _pin_iv      : 銘柄 → {15分足の開始時刻: IV(%)}（DBの15m足）
         #   _pin_times   : 銘柄 → 上の時刻を並べたもの（bisect 用）
@@ -5262,7 +5275,7 @@ class EntrySignalChart(QtWidgets.QWidget):
         self.session_combo.view().setMinimumWidth(65)
         for count in self.SESSION_COUNTS:
             self.session_combo.addItem(str(count), count)
-        self.session_combo.setCurrentText("6")
+        self.session_combo.setCurrentText("10")
         self.session_combo.setToolTip(
             "「セッション開始」から何セッションぶん遡って表示するか。\n"
             "1 = 今のセッションだけ / 2 = 1つ前のセッションから。\n"
@@ -5299,8 +5312,8 @@ class EntrySignalChart(QtWidgets.QWidget):
         self.interval_combo.view().setMinimumWidth(70)
         for label, _minutes in self.INTERVALS:
             self.interval_combo.addItem(label)
-        self.interval_combo.setCurrentText("15m")
-        self.interval_combo.currentTextChanged.connect(self.run_analysis)
+        self.interval_combo.setCurrentText("30m")
+        self.interval_combo.currentTextChanged.connect(self._on_interval_changed)
 
         # How many bars the grid may draw. 1m足 over a whole session needs a
         # few hundred; past that the columns stop being readable.
@@ -5318,17 +5331,17 @@ class EntrySignalChart(QtWidgets.QWidget):
 
         # Which of the three series are drawn, and how solid their fills are.
         self.atm_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("ATM")
-        # PUT / CALL は Δ0.1 の系列。隣に Δ0.02 が並ぶので、どちらのデルタか
+        # PUT / CALL は Δ0.1 の系列。隣に Δ0.15P/0.08C が並ぶので、どちらのデルタか
         # 札で分かるようにしておく（株価チャートの iv_item と同じ呼び方）。
         self.put_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("Δ0.1PUT")
         self.call_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("Δ0.1CALL")
-        # Δ0.02: さらに外側のウィング。板が薄いぶん水準は高いが、両翼が揃って
+        # Δ0.15P/0.08C: プットはΔ0.1より内側、コールはΔ0.1より外側。板が薄いぶん水準は高いが、両翼が揃って
         # 動いたときは本物のボラ需要が出ている合図になる。
-        self.d002_put_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("Δ0.02PUT")
-        self.d002_call_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("Δ0.02CALL")
+        self.d002_put_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("Δ0.15PUT")
+        self.d002_call_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("Δ0.08CALL")
         for box in (self.d002_put_check, self.d002_call_check):
             box.setToolTip(
-                "Δ0.02 の前日比IV（同一行使価格）。\n"
+                "Δ0.15P/0.08C の前日比IV（同一行使価格）。\n"
                 "Δ0.1 よりさらに外側のウィング。水準が高く振れ幅も大きいので、\n"
                 "出すとY軸がそちらに引っ張られます。"
             )
@@ -5413,6 +5426,16 @@ class EntrySignalChart(QtWidgets.QWidget):
                 box.setToolTip("この系列の表示/非表示")
             box.toggled.connect(self._redraw_only)
 
+        # 先物 : 前日比IV の高さの比。選ぶとその比で描き直す。
+        self.panel_ratio_combo: QtWidgets.QComboBox = QtWidgets.QComboBox()
+        for name, share in self.PANEL_RATIOS:
+            self.panel_ratio_combo.addItem(name, share)
+        self.panel_ratio_combo.setToolTip(
+            "先物 : 前日比IV のパネルの高さの比。\n"
+            "標準から、前日比IVを高く・先物を低くする向きに選べます。"
+        )
+        self.panel_ratio_combo.currentIndexChanged.connect(self._redraw_only)
+
         self.alpha_spin: QtWidgets.QDoubleSpinBox = QtWidgets.QDoubleSpinBox()
         self.alpha_spin.setRange(0.05, 1.00)
         self.alpha_spin.setSingleStep(0.05)
@@ -5436,21 +5459,21 @@ class EntrySignalChart(QtWidgets.QWidget):
         self.line_mode_check.toggled.connect(self._redraw_only)
 
         # デルタ線（Δで選び直す行使価格）とピン留め線（固定行使価格）の
-        # 表示切替。どの系列（ATM / PUT / CALL / Δ0.02）を出すかは上の
+        # 表示切替。どの系列（ATM / PUT / CALL / Δ0.15P/0.08C）を出すかは上の
         # 系列のチェックに従い、こちらは「どちらの線で出すか」を選ぶ。
         self.delta_lines_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("デルタ線")
-        self.delta_lines_check.setChecked(True)
+        self.delta_lines_check.setChecked(False)
         self.delta_lines_check.setToolTip(
-            "ATM / Δ0.1 / Δ0.02 のデルタ線（足ごとにその時のΔで行使価格を\n"
+            "ATM / Δ0.1 / Δ0.15P/0.08C のデルタ線（足ごとにその時のΔで行使価格を\n"
             "選び直す線）の表示/非表示。ピン留め線だけ見たいときにOFF。"
         )
         self.delta_lines_check.toggled.connect(self._redraw_only)
 
         self.pinned_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("ピン留め")
-        self.pinned_check.setChecked(False)
+        self.pinned_check.setChecked(True)
         self.pinned_check.setToolTip(
             "ピン留め線（固定行使価格）。IV時系列チャートと同じく、最新の足の\n"
-            "ATM / Δ0.1 / Δ0.02 の行使価格に固定し、その銘柄の前日比IVを追います\n"
+            "ATM / Δ0.1 / Δ0.15P/0.08C の行使価格に固定し、その銘柄の前日比IVを追います\n"
             "（破線＋×）。過去の値はDBの15分足（銘柄別）、最後の点はティックで\n"
             "OptionMasterのチェーンから更新します。「更新」で行使価格を付け直します。\n"
             "※15分足より細かい時間足では、その足を含む15分足の値を使います。"
@@ -5507,6 +5530,8 @@ class EntrySignalChart(QtWidgets.QWidget):
         hbox.addWidget(self.d002_put_check)
         hbox.addWidget(self.d002_call_check)
         hbox.addWidget(self.volume_check)
+        hbox.addWidget(QtWidgets.QLabel("高さ"))
+        hbox.addWidget(self.panel_ratio_combo)
         hbox.addWidget(self.delta_lines_check)
         hbox.addWidget(self.pinned_check)
         hbox.addWidget(self.cursor_check)
@@ -5562,6 +5587,7 @@ class EntrySignalChart(QtWidgets.QWidget):
             "show_d002_put": self.d002_put_check.isChecked(),
             "show_d002_call": self.d002_call_check.isChecked(),
             "show_volume": self.volume_check.isChecked(),
+            "panel_ratio": self.panel_ratio_combo.currentText(),
             "show_delta_lines": self.delta_lines_check.isChecked(),
             "show_pinned": self.pinned_check.isChecked(),
             "fixed_reference": self.fixed_ref_check.isChecked(),
@@ -5588,7 +5614,7 @@ class EntrySignalChart(QtWidgets.QWidget):
         month: str = data.get("month", "")
         if month and self.month_combo.findText(month) >= 0:
             self.month_combo.setCurrentText(month)
-        self.interval_combo.setCurrentText(data.get("interval", "15m"))
+        self.interval_combo.setCurrentText(data.get("interval", "30m"))
         self.max_bars_spin.setValue(data.get("max_bars", self.MAX_COLUMNS))
         self.alpha_spin.setValue(data.get("fill_alpha", 0.45))
         self.line_mode_check.blockSignals(True)
@@ -5603,10 +5629,15 @@ class EntrySignalChart(QtWidgets.QWidget):
         self.d002_put_check.setChecked(data.get("show_d002_put", False))
         self.d002_call_check.setChecked(data.get("show_d002_call", False))
         self.volume_check.setChecked(data.get("show_volume", True))
+        ratio_index: int = self.panel_ratio_combo.findText(data.get("panel_ratio", ""))
+        if ratio_index >= 0:
+            self.panel_ratio_combo.blockSignals(True)
+            self.panel_ratio_combo.setCurrentIndex(ratio_index)
+            self.panel_ratio_combo.blockSignals(False)
         # 表示時（showEvent）に読み込むので、ここでは信号を止めて切替だけ。
         for box, key, default in (
-            (self.delta_lines_check, "show_delta_lines", True),
-            (self.pinned_check, "show_pinned", False),
+            (self.delta_lines_check, "show_delta_lines", False),
+            (self.pinned_check, "show_pinned", True),
         ):
             box.blockSignals(True)
             box.setChecked(data.get(key, default))
@@ -5621,7 +5652,7 @@ class EntrySignalChart(QtWidgets.QWidget):
                 continue
             self._range_trends.append((start, end))
         self.auto_start_check.setChecked(data.get("auto_start", True))
-        saved_sessions: int = data.get("session_count", 6)
+        saved_sessions: int = data.get("session_count", self.session_count())
         if self.session_combo.findText(str(saved_sessions)) < 0:
             # 以前の入力欄では一覧に無い数も選べた。近い方に寄せる。
             saved_sessions = min(
@@ -5688,6 +5719,17 @@ class EntrySignalChart(QtWidgets.QWidget):
             return int(self.session_combo.currentText())
         except (TypeError, ValueError):
             return 1
+
+    def _on_interval_changed(self, label: str) -> None:
+        """時間足が変わったら、決まったセッション数に合わせて読み込む。"""
+        count: int | None = self.SESSIONS_BY_INTERVAL.get(label)
+        if count is not None:
+            # 読み込みは下の1回だけにする
+            self.session_combo.blockSignals(True)
+            self.session_combo.setCurrentText(str(count))
+            self.session_combo.blockSignals(False)
+            self._sync_start_edit()
+        self.run_analysis()
 
     def _on_session_count_changed(self, _value: str) -> None:
         """遡るセッション数が変わったら、開始時刻を引き直して読み込む。"""
@@ -6114,7 +6156,7 @@ class EntrySignalChart(QtWidgets.QWidget):
         if r["call"] and c_prev:
             r["d_call"] = r["call"] - c_prev * 100
 
-        # Δ0.02 は行使価格が別なので、その行使価格で前日IVを引き直す。
+        # Δ0.15P/0.08C は行使価格が別なので、その行使価格で前日IVを引き直す。
         # 片翼の行使価格しか無い足もあるので、0 を渡して取れる方だけ使う。
         if r.get("p2s") or r.get("c2s"):
             try:
@@ -6482,8 +6524,8 @@ class EntrySignalChart(QtWidgets.QWidget):
                 ("atm", "ATM", self.atm_check.isChecked()),
                 ("put", "PUT", self.put_check.isChecked()),
                 ("call", "CALL", self.call_check.isChecked()),
-                ("p2", "PUT2", self.d002_put_check.isChecked()),
-                ("c2", "CALL2", self.d002_call_check.isChecked()),
+                ("p2", "PUT15", self.d002_put_check.isChecked()),
+                ("c2", "CALL08", self.d002_call_check.isChecked()),
             ):
                 strike = self._pin_strikes.get(series)
                 if shown and strike:
@@ -6863,6 +6905,10 @@ class EntrySignalChart(QtWidgets.QWidget):
         w_px: float = max(1.0, self.fig.get_size_inches()[0] * self.fig.dpi)
         h_px: float = max(1.0, self.fig.get_size_inches()[1] * self.fig.dpi)
         show_volume: bool = self.volume_check.isChecked()
+        # 先物 : 前日比IV の高さの比（「高さ」で選んだもの）
+        futures_share: float = (
+            self.panel_ratio_combo.currentData() or self.FUTURES_PANEL_SHARE
+        )
         top_margin: float = min(0.12, 26.0 / h_px)
         bottom_margin: float = min(0.12, 28.0 / h_px)
         # 株価チャートはパネルどうしを隙間なく積む（GraphicsLayout の
@@ -6875,13 +6921,13 @@ class EntrySignalChart(QtWidgets.QWidget):
         if show_volume:
             volume_px: float = min(self.VOLUME_PANEL_PX, panel_px * 0.2)
             rest_px: float = max(2.0, panel_px - volume_px)
-            futures_px: float = rest_px * self.FUTURES_PANEL_SHARE
+            futures_px: float = rest_px * futures_share
             height_ratios: list[float] = [
                 futures_px, rest_px - futures_px, volume_px,
             ]
         else:
             height_ratios = [
-                self.FUTURES_PANEL_SHARE, 1.0 - self.FUTURES_PANEL_SHARE,
+                futures_share, 1.0 - futures_share,
             ]
         gs = self.fig.add_gridspec(
             len(height_ratios), 1, height_ratios=height_ratios, hspace=hspace,
@@ -7149,9 +7195,9 @@ class EntrySignalChart(QtWidgets.QWidget):
                 ("d_put", "#4bffff", "PUT Δ0.1", self.put_check.isChecked() and show_delta),
                 ("d_call", "#ff0000", "CALL Δ0.1", self.call_check.isChecked() and show_delta),
                 ("d_level", "#00ff80", "ATM 面の上下", self.level_check.isChecked()),
-                ("d_p2", "#9b7bff", "PUT Δ0.02",
+                ("d_p2", "#9b7bff", "PUT Δ0.15",
                  self.d002_put_check.isChecked() and show_delta),
-                ("d_c2", "#ffa500", "CALL Δ0.02",
+                ("d_c2", "#ffa500", "CALL Δ0.08",
                  self.d002_call_check.isChecked() and show_delta),
                 # 高さは d_sigma_y（IVのσ帯の物差し）、数字は d_sigma（σ）
                 ("d_sigma_y", "#ffff00", "先物σ", self.sigma_check.isChecked()),
@@ -7167,8 +7213,8 @@ class EntrySignalChart(QtWidgets.QWidget):
                 ("atm", "#ffffff", "ATM", self.atm_check.isChecked()),
                 ("put", "#4bffff", "PUT", self.put_check.isChecked()),
                 ("call", "#ff0000", "CALL", self.call_check.isChecked()),
-                ("p2", "#9b7bff", "PUT2", self.d002_put_check.isChecked()),
-                ("c2", "#ffa500", "CALL2", self.d002_call_check.isChecked()),
+                ("p2", "#9b7bff", "PUT15", self.d002_put_check.isChecked()),
+                ("c2", "#ffa500", "CALL08", self.d002_call_check.isChecked()),
             ):
                 strike = self._pin_strikes.get(series)
                 if shown and strike:
@@ -7367,7 +7413,7 @@ class EntrySignalChart(QtWidgets.QWidget):
             )
 
         # 0の線: 株価チャートの iv_item と同じ灰色の実線。棒・線（zorder 2.5〜2.7）
-        # の上に重ね、Δ0.02 C の黄やσの白い破線と見分けがつくようにする。
+        # の上に重ね、Δ0.08 C の黄やσの白い破線と見分けがつくようにする。
         ax_iv.axhline(0, color="#aaaaaa", linewidth=1.5, linestyle="-", zorder=2.8)
 
         ax_iv.set_axisbelow(True)       # grid stays under the bars
@@ -7427,10 +7473,10 @@ class EntrySignalChart(QtWidgets.QWidget):
         # 並ぶ。札は株価チャートの iv_item と同じ A / P / C / 面。
         iv_tags: dict = {
             "d_atm": "A", "d_put": "P", "d_call": "C", "d_level": "面",
-            "d_p2": "P2", "d_c2": "C2", "d_vi": "VI",
+            "d_p2": "P15", "d_c2": "C08", "d_vi": "VI",
             # ピン留め線は「固」を付けて区別する
             "d_pin_atm": "A固", "d_pin_put": "P固", "d_pin_call": "C固",
-            "d_pin_p2": "P2固", "d_pin_c2": "C2固",
+            "d_pin_p2": "P15固", "d_pin_c2": "C08固",
         }
         iv_y0, iv_y1 = ax_iv.get_ylim()
         for value_key, color, _label in specs + pin_specs:
@@ -7710,41 +7756,17 @@ class EntrySignalChart(QtWidgets.QWidget):
         )
         self._cursor_box.set_visible(False)
 
-        # ---- status line: the latest bar's 前日比
+        # ---- status line: 最終更新の時刻だけ。前日比（基準日比）や先物のσの
+        # 読み出しは出さない。前日IVが取れないときだけ、その旨を添える。
         latest = rows[-1]
+        state: str = ""
         if all(
             latest.get(k) is None
             for k in ("d_atm", "d_level", "d_put", "d_call")
         ):
-            state = "前日IVが取得できません（OptionMasterの「前日データ再読込」をお試しください）"
-        else:
-            def _s(key: str) -> str:
-                v = latest.get(key)
-                return "---" if v is None else f"{v:+.2f}"
-            # 面＝ATMの「面の上下だけ」の分。ATMとの差がそのまま滑りなので、
-            # 隣どうしに並べて読めるようにATMの次に置く。
-            state = (f"{diff_label}　ATM {_s('d_atm')} / 面 {_s('d_level')} / "
-                     f"PUT {_s('d_put')} / CALL {_s('d_call')}")
-            # Δ0.02 は出しているときだけ。両翼が揃って上がると本物のボラ需要。
-            if self.d002_put_check.isChecked():
-                state += f" / 0.02PUT {_s('d_p2')}"
-            if self.d002_call_check.isChecked():
-                state += f" / 0.02CALL {_s('d_c2')}"
-        if pin_specs:
-            state += "　ピン " + " / ".join(
-                f"{lab.split(' ')[0]}{lab[lab.find('('):]} "
-                + ("---" if latest.get(key) is None else f"{latest[key]:+.2f}")
-                for key, _c, lab in pin_specs
-            )
-
-        # 先物が 0σ（前日終値）から何σ離れているか。チャートのσのはしごと
-        # 同じ式: σ = (現在値 − 前日終値) / (前日終値 × ATM日率IV)。
-        # はしごは0.5σ刻みの線しかないので、その間のどこにいるかをここで出す。
-        now_sigma: float | None = self.futures_sigma(latest)
-        if now_sigma is not None:
-            state += f"　先物 {now_sigma:+.2f}σ"
+            state = "　前日IVが取得できません（OptionMasterの「前日データ再読込」をお試しください）"
         self.status_label.setText(
-            "最終更新: " + datetime.now().strftime("%H:%M:%S") + "　" + state
+            "最終更新: " + datetime.now().strftime("%H:%M:%S") + state
         )
 
         self.canvas.draw()
@@ -8838,17 +8860,6 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         add_btn.clicked.connect(self._add_sim_row)
         add_futures_btn: QtWidgets.QPushButton = QtWidgets.QPushButton("先物追加")
         add_futures_btn.clicked.connect(self._add_sim_futures_row)
-        preset_btn: QtWidgets.QPushButton = QtWidgets.QPushButton("セット追加")
-        preset_btn.setToolTip(
-            "次の4組8本をまとめて積みます。\n"
-            "  Δ0.1  コール買い + 先物売り\n"
-            "  Δ0.1  プット買い + 先物買い\n"
-            "  Δ0.02 コール買い + 先物売り\n"
-            "  Δ0.02 プット買い + 先物買い\n"
-            "枚数は左の指定どおり。Δ0.02 だけは、先物のデルタを打ち消す\n"
-            "枚数をその場の実デルタから計算します。"
-        )
-        preset_btn.clicked.connect(lambda: self._add_sim_preset_set("all"))
         preset_d01_btn: QtWidgets.QPushButton = QtWidgets.QPushButton("Δ0.1セット")
         preset_d01_btn.setToolTip(
             "Δ0.1 の2組4本だけを積みます。\n"
@@ -8857,13 +8868,11 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             "枚数は左の指定どおりです。"
         )
         preset_d01_btn.clicked.connect(lambda: self._add_sim_preset_set("d01"))
-        preset_d002_btn: QtWidgets.QPushButton = QtWidgets.QPushButton("Δ0.02セット")
+        preset_d002_btn: QtWidgets.QPushButton = QtWidgets.QPushButton("Δ0.15セット")
         preset_d002_btn.setToolTip(
-            "Δ0.02 の2組4本だけを積みます。\n"
-            "  Δ0.02 コール買い + 先物売り\n"
-            "  Δ0.02 プット買い + 先物買い\n"
-            "OPの枚数は、先物のデルタを打ち消す枚数をその場の実デルタから\n"
-            "計算します（先物の枚数は左の指定どおり）。"
+            "オプションだけを2本積みます（先物は付けません）。\n"
+            "  Δ0.08 コール買い ×4\n"
+            "  Δ0.15 プット買い ×2"
         )
         preset_d002_btn.clicked.connect(lambda: self._add_sim_preset_set("d002"))
         del_btn: QtWidgets.QPushButton = QtWidgets.QPushButton("行削除")
@@ -8901,7 +8910,6 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         sim_param_hbox.addStretch()
         sim_param_hbox.addWidget(add_btn)
         sim_param_hbox.addWidget(add_futures_btn)
-        sim_param_hbox.addWidget(preset_btn)
         sim_param_hbox.addWidget(preset_d01_btn)
         sim_param_hbox.addWidget(preset_d002_btn)
         sim_param_hbox.addWidget(del_btn)
@@ -9187,6 +9195,8 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 "entry_price": pos["entry_price"],
                 "entry_iv": pos["entry_iv"],
                 "entry_underlying": pos.get("entry_underlying", 0),
+                "entry_futures_price": pos.get("entry_futures_price", 0.0),
+                "rss_entry_dt": pos.get("rss_entry_dt", ""),
                 "entry_tte": pos.get("entry_tte", 0),
                 "entry_time": pos.get("entry_time", ""),
                 "entry_delta": pos.get("entry_delta", 0),
@@ -9289,6 +9299,8 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 "entry_price": pos_data["entry_price"],
                 "entry_iv": pos_data["entry_iv"],
                 "entry_underlying": pos_data.get("entry_underlying", 0),
+                "entry_futures_price": pos_data.get("entry_futures_price", 0.0),
+                "rss_entry_dt": pos_data.get("rss_entry_dt", ""),
                 "entry_tte": pos_data.get("entry_tte", 0),
                 "entry_time": pos_data.get("entry_time", ""),
                 "entry_delta": pos_data.get("entry_delta", 0),
@@ -9393,7 +9405,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
     PRESET_TITLES: dict = {
         "all": "セット追加",
         "d01": "Δ0.1セット",
-        "d002": "Δ0.02セット",
+        "d002": "Δ0.15セット",
     }
 
     def _add_sim_row(self) -> None:
@@ -9429,6 +9441,9 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         cp_str: str = "C" if option.option_type > 0 else "P"
         entry_underlying: float = option.underlying.mid_price if option.underlying else 0
         return {
+            # 先物を付けないOP単独の建玉でも 先物差 を出せるよう、建てた時点の
+            # 先物価格（このOPの原資産＝同じ限月の先物）を持っておく。
+            "entry_futures_price": PayoffDiagramChart._option_futures_price(option),
             "option_data": option,
             "underlying_data": None,
             "chain_symbol": chain_symbol,
@@ -9516,17 +9531,21 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         組み方（kind="all" なら4組8本）:
           Δ0.1  コール買い ×n   + 先物 売り ×n
           Δ0.1  プット買い ×n   + 先物 買い ×n
-          Δ0.02 コール買い ×N   + 先物 売り ×n
-          Δ0.02 プット買い ×N   + 先物 買い ×n
+          Δ0.08 コール買い ×N   + 先物 売り ×n
+          Δ0.15 プット買い ×N   + 先物 買い ×n
 
-        kind が "d01" なら上の2組だけ、"d002" なら下の2組だけを積む。
+        kind が "d01" なら上の2組だけを積む。
 
-        n は 枚数 の指定（OP側・先物側とも絶対値）。Δ0.02 の N だけは、
+        kind が "d002"（Δ0.15セット）なら先物は付けず、OPだけを固定枚数で積む:
+          Δ0.08 コール買い ×4
+          Δ0.15 プット買い ×2
+
+        n は 枚数 の指定（OP側・先物側とも絶対値）。Δ0.15P/0.08C の N だけは、
         先物 n 枚ぶんのデルタを打ち消す枚数を実デルタから出す:
 
             N = round(先物のデルタ合計 / OP1枚のデルタ)
 
-        Δ0.02 は板が薄くデルタが日々変わるので、固定枚数ではなくその場の
+        Δ0.15P/0.08C は板が薄くデルタが日々変わるので、固定枚数ではなくその場の
         デルタから計算する。
         """
         title: str = self.PRESET_TITLES.get(kind, "セット追加")
@@ -9548,7 +9567,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             underlying.size * (0.1 if futures_type == "先物ミニ" else 1.0) * fut_lots
         )
 
-        # 行使価格 → OptionData。チェーンが持っているΔ0.1／Δ0.02の行使価格から引く。
+        # 行使価格 → OptionData。チェーンが持っているΔ0.1／Δ0.15P/0.08Cの行使価格から引く。
         calls: dict = {o.strike_price: o for o in op_chain.calls.values()}
         puts: dict = {o.strike_price: o for o in op_chain.puts.values()}
 
@@ -9556,9 +9575,16 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         plan: list = [
             ("d01", "Δ0.1 コール", op_chain.eris_c_strike, calls, -1, None),
             ("d01", "Δ0.1 プット", op_chain.eris_p_strike, puts, +1, None),
-            ("d002", "Δ0.02 コール", op_chain.delta002_c_strike, calls, -1, futures_delta),
-            ("d002", "Δ0.02 プット", op_chain.delta002_p_strike, puts, +1, futures_delta),
+            ("d002", "Δ0.08 コール", op_chain.delta002_c_strike, calls, -1, futures_delta),
+            ("d002", "Δ0.15 プット", op_chain.delta002_p_strike, puts, +1, futures_delta),
         ]
+        if kind == "d002":
+            # Δ0.15セット: OPだけ、固定枚数（コール4枚・プット2枚）。先物は付けない。
+            self._add_sim_option_only_set(title, op_symbol, [
+                ("Δ0.08 コール", op_chain.delta002_c_strike, calls, 4),
+                ("Δ0.15 プット", op_chain.delta002_p_strike, puts, 2),
+            ])
+            return
         if kind != "all":
             plan = [row for row in plan if row[0] == kind]
 
@@ -9593,6 +9619,36 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self.sim_positions.extend(rows)
         self._refresh_sim_table()
         print(f"[{title}] " + " | ".join(notes))
+
+    def _add_sim_option_only_set(
+        self, title: str, op_symbol: str, plan: list
+    ) -> None:
+        """OPだけを固定枚数で積む。plan は (名前, 行使価格, 表から引く辞書, 枚数)。"""
+        rows: list = []
+        notes: list = []
+        for name, strike, table, op_lots in plan:
+            option = table.get(strike) if strike else None
+            if option is None:
+                notes.append(f"{name}: 行使価格が取れません")
+                continue
+            rows.append(self._make_option_position(op_symbol, option, op_lots))
+            notes.append(f"{name} {option.strike_price:.0f} 買い×{op_lots}")
+
+        if not rows:
+            self._warn_preset(title, "\n".join(notes) or "追加できる建玉がありません")
+            return
+
+        self.sim_positions.extend(rows)
+        self._refresh_sim_table()
+        print(f"[{title}] " + " | ".join(notes))
+
+    @staticmethod
+    def _option_futures_price(option: OptionData | None) -> float:
+        """このOPの原資産（同じ限月の先物）の現在値。先物ミニの呼値に丸める。"""
+        und = option.underlying if option else None
+        if not und or not und.mid_price:
+            return 0.0
+        return PayoffDiagramChart._snap_price(und.mid_price, "futures", True)
 
     def _warn_preset(self, title: str, message: str) -> None:
         QtWidgets.QMessageBox.warning(self, title, message)
@@ -9917,6 +9973,15 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         # column pairs option ↔ future correctly. Stable within equal times.
         specs.sort(key=lambda sp: sp["entry_dt"])
 
+        # 取込のたびにRSS行は作り直すので、前回の取込で記録した建てた時点の先物
+        # 価格は、同じ約定（銘柄・建値・約定日時）の行から引き継ぐ。引き継がないと
+        # 取込のたびに 先物差 が 0 に戻ってしまう。
+        prev_fut_prices: dict = {}
+        for p in self.sim_positions:
+            if p.get("rss_imported") and p.get("entry_futures_price"):
+                key = (p.get("vt_symbol", ""), p.get("entry_price"), p.get("rss_entry_dt", ""))
+                prev_fut_prices.setdefault(key, p["entry_futures_price"])
+
         # Replace RSS-imported rows, keep manual ones.
         self.sim_positions = [p for p in self.sim_positions if not p.get("rss_imported")]
 
@@ -9944,7 +10009,17 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                     skipped.append(f"{info['raw']} (行使価格{info['strike']}未検出)")
                     continue
                 entry_underlying = option.underlying.mid_price if option.underlying else 0
+                entry_dt = spec.get("entry_dt")
+                rss_entry_dt: str = (
+                    entry_dt.isoformat()
+                    if isinstance(entry_dt, datetime) and entry_dt != datetime.min else ""
+                )
+                entry_futures_price: float = prev_fut_prices.get(
+                    (option.vt_symbol, spec["entry_price"], rss_entry_dt)
+                ) or self._option_futures_price(option)
                 self.sim_positions.append({
+                    "entry_futures_price": entry_futures_price,
+                    "rss_entry_dt": rss_entry_dt,
                     "option_data": option,
                     "underlying_data": None,
                     "chain_symbol": chain_symbol,
@@ -10078,6 +10153,9 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         row_is_option: list[bool] = []
         # Per-row futures diff (current − entry price); None for option rows.
         row_fut_diffs: list[float | None] = []
+        # Option rows: current futures − futures price recorded at entry. Used for
+        # 先物差 only when the option's set has no futures row.
+        row_opt_fut_diffs: list[float | None] = []
 
         for row, pos in enumerate(self.sim_positions):
             month_display: str = pos["chain_symbol"].split(".")[0]
@@ -10198,6 +10276,13 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 row_fut_diffs.append(cur_price - entry_price)
             else:
                 row_fut_diffs.append(None)
+            opt_fut_diff: float | None = None
+            if not is_futures_row and opt is not None and not closed:
+                entry_fut: float = pos.get("entry_futures_price", 0.0) or 0.0
+                cur_fut: float = self._option_futures_price(opt)
+                if entry_fut and cur_fut:
+                    opt_fut_diff = cur_fut - entry_fut
+            row_opt_fut_diffs.append(opt_fut_diff)
 
             # Column 0: checkbox for enabled state
             check_item = QtWidgets.QTableWidgetItem()
@@ -10361,6 +10446,9 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             fut_vals: list[float] = [
                 row_fut_diffs[r] for r in set_rows if row_fut_diffs[r] is not None
             ]
+            if not fut_vals and row_opt_fut_diffs[leader] is not None:
+                # 先物の付いていないOP単独の行: そのOPの先物の値動きで代用する。
+                fut_vals = [row_opt_fut_diffs[leader]]
             if fut_vals:
                 fut_total: float = sum(fut_vals)
                 self.sim_table.setItem(

@@ -21,6 +21,10 @@ from ..base import (
 COLOR_WHITE = QtGui.QColor("white")
 COLOR_POS = QtGui.QColor("yellow")
 COLOR_GREEKS = QtGui.QColor("cyan")
+# T型报价で Δ0.15 プット / Δ0.08 コールの銘柄に敷く背景。株価チャートの
+# 線の色（プット青・コール黄）に合わせ、文字が読めるよう暗めにする。
+COLOR_DELTA_PUT_BG = QtGui.QColor(30, 60, 140)
+COLOR_DELTA_CALL_BG = QtGui.QColor(110, 90, 0)
 
 
 class MonitorCell(QtWidgets.QTableWidgetItem):
@@ -125,6 +129,7 @@ class OptionMarketMonitor(MonitorTable):
         {"name": "theo_theta", "display": "Theta", "cell": GreeksCell},
         {"name": "theo_gamma", "display": "Gamma", "cell": GreeksCell},
         {"name": "theo_delta", "display": "Delta", "cell": GreeksCell},
+        {"name": "price_spread", "display": "差", "cell": MonitorCell},
         {"name": "open_interest", "display": "持仓量", "cell": MonitorCell},
         {"name": "volume", "display": "成交量", "cell": MonitorCell},
         {"name": "bid_impv", "display": "买隐波", "cell": BidCell},
@@ -147,6 +152,8 @@ class OptionMarketMonitor(MonitorTable):
         self.cells: dict[str, dict] = {}
         self.option_symbols: set[str] = set()
         self.underlying_option_map: dict[str, list] = defaultdict(list)
+        # chain_symbol → (Δ0.15 プットの vt_symbol, Δ0.08 コールの vt_symbol)
+        self.delta_highlights: dict[str, tuple[str, str]] = {}
 
         self.init_ui()
         self.register_event()
@@ -166,6 +173,7 @@ class OptionMarketMonitor(MonitorTable):
         self.cells.clear()
         self.option_symbols.clear()
         self.underlying_option_map.clear()
+        self.delta_highlights.clear()
 
         # Store option and underlying symbols
         portfolio: PortfolioData = self.option_engine.get_portfolio(self.portfolio_name)
@@ -259,6 +267,55 @@ class OptionMarketMonitor(MonitorTable):
             # Move to next row
             current_row += 1
 
+        self.update_delta_highlights()
+
+    def update_delta_highlights(self) -> None:
+        """Δ0.15 プット / Δ0.08 コールの銘柄の行（その側の列）に色を敷く。
+
+        行使価格はチェーンが値動きに合わせて選び直す（ChainData の
+        delta002_p_strike / delta002_c_strike）ので、変わったときだけ塗り直す。
+        """
+        portfolio: PortfolioData = self.option_engine.get_portfolio(self.portfolio_name)
+        if not portfolio:
+            return
+
+        for chain_symbol, chain in portfolio.chains.items():
+            put_symbol: str = ""
+            call_symbol: str = ""
+            p_strike = getattr(chain, "delta002_p_strike", None)
+            c_strike = getattr(chain, "delta002_c_strike", None)
+            if p_strike:
+                for put in chain.puts.values():
+                    if put.strike_price == p_strike:
+                        put_symbol = put.vt_symbol
+                        break
+            if c_strike:
+                for call in chain.calls.values():
+                    if call.strike_price == c_strike:
+                        call_symbol = call.vt_symbol
+                        break
+
+            old: tuple[str, str] = self.delta_highlights.get(chain_symbol, ("", ""))
+            new: tuple[str, str] = (put_symbol, call_symbol)
+            if old == new:
+                continue
+
+            for vt_symbol in old:
+                if vt_symbol and vt_symbol not in new:
+                    self._set_row_background(vt_symbol, None)
+            self._set_row_background(put_symbol, COLOR_DELTA_PUT_BG)
+            self._set_row_background(call_symbol, COLOR_DELTA_CALL_BG)
+            self.delta_highlights[chain_symbol] = new
+
+    def _set_row_background(self, vt_symbol: str, color: QtGui.QColor | None) -> None:
+        """その銘柄の側の列だけ背景を塗る（None で元に戻す）。"""
+        option_cells: dict | None = self.cells.get(vt_symbol) if vt_symbol else None
+        if not option_cells:
+            return
+        brush: QtGui.QBrush = QtGui.QBrush(color) if color else QtGui.QBrush()
+        for cell in option_cells.values():
+            cell.setBackground(brush)
+
     def register_event(self) -> None:
         """"""
         self.signal_tick.connect(self.process_tick_event)
@@ -293,6 +350,10 @@ class OptionMarketMonitor(MonitorTable):
             for vt_symbol in option_symbols:
                 self.update_impv(vt_symbol)
                 self.update_greeks(vt_symbol)
+        else:
+            return
+
+        self.update_delta_highlights()
 
     def process_trade_event(self, event: Event) -> None:
         """"""
@@ -343,6 +404,13 @@ class OptionMarketMonitor(MonitorTable):
         option_cells["bid_volume"].setText(_count(tick.bid_volume_1))
         option_cells["ask_price"].setText(_price(tick.ask_price_1))
         option_cells["ask_volume"].setText(_count(tick.ask_volume_1))
+
+        # 買値・売値のどちらかが無い（None か 0）ときは差を出さず空欄にする
+        spread: float | None = None
+        if tick.bid_price_1 and tick.ask_price_1:
+            spread = tick.ask_price_1 - tick.bid_price_1
+        option_cells["price_spread"].setText("" if spread is None else f"{spread:.0f}")
+
         option_cells["volume"].setText(_count(tick.volume))
         option_cells["open_interest"].setText(_count(tick.open_interest))
 
