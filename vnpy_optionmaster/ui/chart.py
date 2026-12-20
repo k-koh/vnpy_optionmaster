@@ -8747,6 +8747,15 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self._update_timer.timeout.connect(self._on_update_timer)
         self._pending_update: bool = False
 
+        # IV推移タブ: 銘柄ごとの15分足IV（DBから読んだもの）と、描いた中身の
+        # 署名（同じなら描き直さない）、カーソル用に描いた系列。
+        self._iv_hist_cache: dict[str, dict] = {}
+        self._iv_hist_sig: tuple | None = None
+        self._iv_hist_times: list[datetime] = []
+        self._iv_hist_series: list[dict] = []
+        self._iv_hist_up: list[bool] = []
+        self._iv_hist_vline = None
+
         self.init_ui()
         self._load_settings()
 
@@ -8850,6 +8859,8 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self.sim_table.horizontalHeader().setDefaultSectionSize(55)
         self.sim_table.horizontalHeader().setMinimumSectionSize(30)
         self.sim_table.itemChanged.connect(self._on_sim_table_item_changed)
+        # 選んだオプション行のIVの動きを IV推移 タブに出す
+        self.sim_table.itemSelectionChanged.connect(self._on_sim_selection_changed)
         # セット（OP＋先物）を枠線で囲む。枠の範囲は _refresh_sim_table が
         # 合計損益と同じ区切りで入れる。
         self.sim_set_delegate: SimSetBorderDelegate = SimSetBorderDelegate(self.sim_table)
@@ -9023,6 +9034,64 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self.vega_canvas: FigureCanvas = FigureCanvas(self.vega_fig)
         self.vega_ax = self.vega_fig.add_subplot(111)
         self.chart_tabs.addTab(self.vega_canvas, "Vega")
+
+        # IV推移: 建玉の表で選んだオプション行の、建時刻からのIVの動き。
+        # 見た目はエントリー判定の前日比IVと同じで、0 の基準が「前日の引け」
+        # ではなく「建時刻のIV（建IV%）」になる。
+        self.iv_hist_widget: QtWidgets.QWidget = QtWidgets.QWidget()
+        self.iv_hist_fig: Figure = Figure()
+        self.iv_hist_canvas: FigureCanvas = FigureCanvas(self.iv_hist_fig)
+        self.iv_hist_label: QtWidgets.QLabel = QtWidgets.QLabel(
+            "建玉の表でオプションの行を選ぶと、建時刻からのIVの動きを表示します"
+        )
+        self.iv_hist_label.setStyleSheet("font-size: 12px;")
+        self.iv_hist_label.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        # 系列が増えると文が長くなる。その長さでタブ（図）が広がらないよう、
+        # 幅は周りに合わせ、入りきらない分は折り返す。
+        self.iv_hist_label.setWordWrap(True)
+        self.iv_hist_label.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Ignored,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
+        # 日経VI も同じ図に重ねる。始まりと基準は、選んだ行のうち一番早い建時刻。
+        self.iv_hist_vi_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("日経VI")
+        self.iv_hist_vi_check.setChecked(True)
+        self.iv_hist_vi_check.setToolTip(
+            "日経VI（先物分足の n225_vi）を重ねます。\n"
+            "選んだ行のうち一番早い建時刻から始め、その時刻のVIを0（基準VI）にします。"
+        )
+        self.iv_hist_vi_check.toggled.connect(self._on_iv_hist_vi_toggled)
+        # 全部の線（選んだコール・プット＋日経VI）がそろって上向きの時間帯を塗る
+        self.iv_hist_up_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("全上向き")
+        self.iv_hist_up_check.setChecked(True)
+        self.iv_hist_up_check.setToolTip(
+            "表示中の線（選んだコール・プットと日経VI）が、すべて N 点前より\n"
+            "上がっている時間帯を緑で塗ります。買いの入り・決済の目安に。"
+        )
+        self.iv_hist_up_check.toggled.connect(self._on_iv_hist_vi_toggled)
+        self.iv_hist_up_spin: QtWidgets.QSpinBox = QtWidgets.QSpinBox()
+        self.iv_hist_up_spin.setRange(1, 16)
+        self.iv_hist_up_spin.setValue(2)
+        self.iv_hist_up_spin.setPrefix("N=")
+        self.iv_hist_up_spin.setToolTip(
+            "上向きの判定: 何点（15分足）前と比べるか。\n"
+            "1 は細かく反応、大きいほどノイズに強く遅れる。"
+        )
+        self.iv_hist_up_spin.valueChanged.connect(self._on_iv_hist_vi_toggled)
+        iv_hist_top: QtWidgets.QHBoxLayout = QtWidgets.QHBoxLayout()
+        iv_hist_top.addWidget(self.iv_hist_label, stretch=1)
+        iv_hist_top.addWidget(self.iv_hist_up_check)
+        iv_hist_top.addWidget(self.iv_hist_up_spin)
+        iv_hist_top.addWidget(self.iv_hist_vi_check)
+        iv_hist_vbox: QtWidgets.QVBoxLayout = QtWidgets.QVBoxLayout()
+        iv_hist_vbox.setContentsMargins(0, 0, 0, 0)
+        iv_hist_vbox.addLayout(iv_hist_top)
+        iv_hist_vbox.addWidget(self.iv_hist_canvas, stretch=1)
+        self.iv_hist_widget.setLayout(iv_hist_vbox)
+        # 損益のすぐ右に置く
+        self.chart_tabs.insertTab(1, self.iv_hist_widget, "IV推移")
+        self.iv_hist_canvas.mpl_connect("motion_notify_event", self._on_iv_hist_mouse_move)
+        self.chart_tabs.currentChanged.connect(self._on_chart_tab_changed)
 
         # Crosshair cursor setup — elements are created per-axis after each redraw
         self._cursor_lines: dict[str, tuple] = {}
@@ -9226,6 +9295,9 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             "iv_auto_delta": self.iv_auto_delta_combo.currentText(),
             "show_legs": self.show_legs_check.isChecked(),
             "show_expiry": self.show_expiry_check.isChecked(),
+            "iv_hist_show_vi": self.iv_hist_vi_check.isChecked(),
+            "iv_hist_show_up": self.iv_hist_up_check.isChecked(),
+            "iv_hist_up_n": self.iv_hist_up_spin.value(),
             "window_width": self.width(),
             "window_height": self.height(),
             "splitter_sizes": self.splitter.sizes(),
@@ -9250,6 +9322,15 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             self.iv_auto_delta_combo.setCurrentIndex(_adi)
         self.show_legs_check.setChecked(data.get("show_legs", True))
         self.show_expiry_check.setChecked(data.get("show_expiry", True))
+        self.iv_hist_vi_check.blockSignals(True)
+        self.iv_hist_vi_check.setChecked(data.get("iv_hist_show_vi", True))
+        self.iv_hist_vi_check.blockSignals(False)
+        self.iv_hist_up_check.blockSignals(True)
+        self.iv_hist_up_check.setChecked(data.get("iv_hist_show_up", True))
+        self.iv_hist_up_check.blockSignals(False)
+        self.iv_hist_up_spin.blockSignals(True)
+        self.iv_hist_up_spin.setValue(int(data.get("iv_hist_up_n", 2)))
+        self.iv_hist_up_spin.blockSignals(False)
 
         # Restore RSS execution ledger
         self._rss_ledger = list(data.get("rss_ledger", []))
@@ -10580,6 +10661,511 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         # edited, so live-price updates flow through the rest of the table.
         self._refresh_sim_table()
         self._run_sim_analysis()
+        if self._iv_hist_tab_shown():
+            self._update_iv_history_chart()
+
+    # ------------------------------------------------------------------
+    #  IV推移 tab: 選んだオプション行の、建時刻からのIV（建IV比）
+    # ------------------------------------------------------------------
+    # DBの15分足を読み直す間隔（秒）。その間はライブIVだけで最後の点を動かす。
+    IV_HIST_DB_INTERVAL: float = 30.0
+    # 何本選んでも見分けられるよう、コールは赤系・プットは青系で順に色を変える
+    # 日経VI の線はエントリー判定と同じマゼンタ（コールの色には使わない）
+    IV_HIST_VI_COLOR: str = "#ff40ff"
+    IV_HIST_CALL_COLORS: tuple = ("#ff4040", "#ffa500", "#ff9090", "#ffff00")
+    IV_HIST_PUT_COLORS: tuple = ("#4bffff", "#9b7bff", "#00ff80", "#6f9bff")
+
+    def _iv_hist_tab_shown(self) -> bool:
+        return self.chart_tabs.currentWidget() is self.iv_hist_widget
+
+    def _on_chart_tab_changed(self, _index: int) -> None:
+        if self._iv_hist_tab_shown():
+            self._iv_hist_sig = None
+            self._update_iv_history_chart()
+
+    def _on_sim_selection_changed(self) -> None:
+        if self._iv_hist_tab_shown():
+            self._update_iv_history_chart()
+
+    def _market_open(self) -> bool:
+        """立会中か（エントリー判定と同じ: 時刻と KBS の休場モードの両方を見る）。"""
+        main_engine = getattr(self.option_engine, "main_engine", None)
+        gateway = main_engine.get_gateway("KBS") if main_engine else None
+        if gateway is not None and getattr(gateway, "market_closed_mode", False):
+            return False
+        return jpx_market_open(datetime.now())
+
+    def _selected_option_positions(self) -> list[dict]:
+        """建玉の表で選ばれている行のうち、オプションの建玉（表の並び順）。"""
+        rows: list[int] = sorted({i.row() for i in self.sim_table.selectedIndexes()})
+        return [
+            self.sim_positions[r] for r in rows
+            if 0 <= r < len(self.sim_positions)
+            and self.sim_positions[r]["kind"] == "option"
+        ]
+
+    @staticmethod
+    def _position_db_symbol(pos: dict) -> str:
+        """DBの15分足の銘柄名。"nk-2610.JPX" のプット 38000 → "nk-2610-P-38000"。"""
+        cp: str = "C" if pos["cp"] > 0 else "P"
+        return f"{pos['chain_symbol'].split('.')[0]}-{cp}-{int(pos['strike'])}"
+
+    @staticmethod
+    def _position_entry_dt(pos: dict) -> datetime | None:
+        """建時刻（行を作った時刻＝表の 建時刻）。DB と同じタイムゾーンで返す。"""
+        text: str = pos.get("entry_time", "")
+        if not text:
+            return None
+        try:
+            dt: datetime = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.astimezone()        # 保存はローカルの naive 時刻
+        return dt.astimezone(DB_TZ)
+
+    def _load_iv_hist_bars(self, symbol: str, start: datetime) -> dict:
+        """その銘柄の15分足IV(%)を start から読む。読んだぶんは覚えておき、
+        次からは最後の足から読み直すだけにする（形成中の足は記録側が毎分
+        上書きするので、最後の足も読み直す）。"""
+        floor_start: datetime = start.replace(
+            minute=start.minute - start.minute % 15, second=0, microsecond=0
+        )
+        now_ts: float = datetime.now().timestamp()
+        cache: dict | None = self._iv_hist_cache.get(symbol)
+        if cache is None or floor_start < cache["start"]:
+            cache = {"start": floor_start, "ivs": {}, "last_dt": None, "loaded": 0.0}
+            self._iv_hist_cache[symbol] = cache
+        elif now_ts - cache["loaded"] < self.IV_HIST_DB_INTERVAL:
+            return cache
+
+        try:
+            bars: list[BarData] = get_database().load_bar_data(
+                symbol=symbol, exchange=Exchange.JPX, interval=Interval.MINUTE15,
+                start=cache["last_dt"] or cache["start"], end=datetime.now(DB_TZ),
+            )
+        except Exception:
+            bars = []
+        for bar in bars:
+            if not bar.iv or bar.iv <= 0:
+                continue
+            cache["ivs"][bar.datetime] = bar.iv * 100
+            if cache["last_dt"] is None or bar.datetime > cache["last_dt"]:
+                cache["last_dt"] = bar.datetime
+        cache["loaded"] = now_ts
+        return cache
+
+    def _build_iv_hist_series(self, pos: dict, live_ok: bool) -> dict | None:
+        """1本ぶんの系列。点は (時刻, 建IV比, IV%)。時刻は足の終わり（その
+        時点のIV）で、先頭は建時刻の 0（＝建IV）。"""
+        start: datetime | None = self._position_entry_dt(pos)
+        if start is None:
+            return None
+        symbol: str = self._position_db_symbol(pos)
+        cache: dict = self._load_iv_hist_bars(symbol, start)
+        now: datetime = datetime.now(DB_TZ)
+        floor_start: datetime = start.replace(
+            minute=start.minute - start.minute % 15, second=0, microsecond=0
+        )
+
+        opt: OptionData | None = pos.get("option_data")
+        live_iv: float = (
+            opt.mid_impv * 100 if live_ok and opt is not None and opt.mid_impv else 0.0
+        )
+
+        raw: list[tuple[datetime, float]] = []
+        for bar_dt in sorted(cache["ivs"]):
+            if bar_dt < floor_start:
+                continue
+            close_dt: datetime = bar_dt + timedelta(minutes=15)
+            if close_dt > now:
+                # 形成中の足: 立会中ならライブ値で置き換える
+                if live_iv:
+                    continue
+                close_dt = now
+            if close_dt <= start:
+                continue
+            raw.append((close_dt, cache["ivs"][bar_dt]))
+        if live_iv:
+            raw.append((now, live_iv))
+
+        base: float = (pos.get("entry_iv", 0) or 0) * 100
+        if not base:
+            if not raw:
+                return None
+            base = raw[0][1]
+
+        cp: str = "C" if pos["cp"] > 0 else "P"
+        return {
+            "label": f"{cp}{int(pos['strike'])} {pos['chain_symbol'].split('.')[0]}",
+            "is_call": pos["cp"] > 0,
+            "base": base,
+            "start": start,
+            "chain_symbol": pos["chain_symbol"],
+            "points": [(start, 0.0, base)] + [(dt, iv - base, iv) for dt, iv in raw],
+        }
+
+    def _on_iv_hist_vi_toggled(self, *_args) -> None:
+        """日経VI・全上向き・N の変更。線が同じでも描き直す。"""
+        self._iv_hist_sig = None
+        if self._iv_hist_tab_shown():
+            self._update_iv_history_chart()
+
+    def _load_iv_hist_vi(self, symbol: str, start: datetime) -> dict:
+        """先物分足の日経VI（n225_vi、%単位）を読む。基準（start 時点の値）が
+        休場中の建時刻でも取れるよう、1日前から読む。読み直しは IV と同じく
+        最後の足から、間隔も同じ。"""
+        load_start: datetime = (start - timedelta(days=1)).replace(second=0, microsecond=0)
+        now_ts: float = datetime.now().timestamp()
+        cache: dict | None = self._iv_hist_cache.get(("vi", symbol))
+        if cache is None or load_start < cache["start"]:
+            cache = {"start": load_start, "ivs": {}, "last_dt": None, "loaded": 0.0}
+            self._iv_hist_cache[("vi", symbol)] = cache
+        elif now_ts - cache["loaded"] < self.IV_HIST_DB_INTERVAL:
+            return cache
+
+        try:
+            bars: list[BarData] = get_database().load_bar_data(
+                symbol=symbol, exchange=Exchange.JPX, interval=Interval.MINUTE,
+                start=cache["last_dt"] or cache["start"], end=datetime.now(DB_TZ),
+            )
+        except Exception:
+            bars = []
+        for bar in bars:
+            vi = getattr(bar, "n225_vi", 0)
+            if not vi or vi <= 0:
+                continue
+            cache["ivs"][bar.datetime] = vi
+            if cache["last_dt"] is None or bar.datetime > cache["last_dt"]:
+                cache["last_dt"] = bar.datetime
+        cache["loaded"] = now_ts
+        return cache
+
+    def _build_iv_hist_vi_series(self, series: list[dict], live_ok: bool) -> dict | None:
+        """日経VIの系列。始まりは選んだ行のうち一番早い建時刻で、その時刻の
+        VI（それ以前で最後の分足の値）を基準VI＝0 にする。点はオプションと
+        同じく15分ごと（足の終わりの時刻に、その15分で最後のVI）。"""
+        first: dict = min(series, key=lambda s: s["start"])
+        start: datetime = first["start"]
+        symbol: str = first["chain_symbol"].split(".")[0]      # 先物 "nk-2702"
+        cache: dict = self._load_iv_hist_vi(symbol, start)
+        values: dict[datetime, float] = cache["ivs"]
+        times: list[datetime] = sorted(values)
+        if not times:
+            return None
+
+        # 基準VI: 建時刻以前で最後の値（無ければ建時刻後の最初の値）
+        j: int = bisect.bisect_right(times, start) - 1
+        base: float = values[times[j]] if j >= 0 else values[times[0]]
+
+        live_vi: float = 0.0
+        if live_ok:
+            portfolio: PortfolioData = self.option_engine.get_portfolio(self.portfolio_name)
+            chain: ChainData | None = portfolio.chains.get(first["chain_symbol"])
+            tick = getattr(getattr(chain, "underlying", None), "tick", None)
+            live_vi = getattr(tick, "n225_vi", 0) or 0.0
+
+        now: datetime = datetime.now(DB_TZ)
+        buckets: dict[datetime, float] = {}       # 15分足の終わり → その中で最後のVI
+        for dt in times:
+            if dt <= start:
+                continue
+            floor: datetime = dt.replace(minute=dt.minute - dt.minute % 15)
+            buckets[floor + timedelta(minutes=15)] = values[dt]
+
+        raw: list[tuple[datetime, float]] = []
+        for close_dt in sorted(buckets):
+            vi: float = buckets[close_dt]
+            if close_dt > now:
+                if live_vi:
+                    continue            # 形成中: ライブ値で置き換える
+                close_dt = now
+            raw.append((close_dt, vi))
+        if live_vi:
+            raw.append((now, live_vi))
+
+        return {
+            "label": "日経VI",
+            "is_vi": True,
+            "is_call": False,
+            "color": self.IV_HIST_VI_COLOR,
+            "base": base,
+            "start": start,
+            "chain_symbol": first["chain_symbol"],
+            "points": [(start, 0.0, base)] + [(dt, v - base, v) for dt, v in raw],
+        }
+
+    def _update_iv_history_chart(self) -> None:
+        """IV推移タブを描く。中身が前回と同じなら描き直さない（毎秒の更新用）。"""
+        positions: list[dict] = self._selected_option_positions()
+        live_ok: bool = self._market_open()
+        series: list[dict] = [
+            s for s in (self._build_iv_hist_series(p, live_ok) for p in positions) if s
+        ]
+        if series and self.iv_hist_vi_check.isChecked():
+            vi_series: dict | None = self._build_iv_hist_vi_series(series, live_ok)
+            if vi_series:
+                series.append(vi_series)
+        signature: tuple = tuple(
+            (s["label"], s["base"], tuple(s["points"])) for s in series
+        ) + ((self.iv_hist_up_check.isChecked(), self.iv_hist_up_spin.value()),)
+        if signature == self._iv_hist_sig:
+            return
+        self._iv_hist_sig = signature
+
+        fig: Figure = self.iv_hist_fig
+        fig.clear()
+        self._iv_hist_vline = None
+        self._iv_hist_series = series
+        self._iv_hist_times = []
+        self._iv_hist_up = []
+
+        if not series:
+            ax = fig.add_subplot(111)
+            ax.axis("off")
+            message: str = (
+                "建玉の表でオプションの行を選んでください（複数選択可）"
+                if not positions else
+                "IVのデータがありません（建時刻・DBの15分足を確認してください）"
+            )
+            ax.text(0.5, 0.5, message, ha="center", va="center",
+                    color="#888888", fontsize=12)
+            self.iv_hist_canvas.draw_idle()
+            self.iv_hist_label.setText(
+                "建玉の表でオプションの行を選ぶと、建時刻からのIVの動きを表示します"
+            )
+            return
+
+        # 横軸は時刻の並び（エントリー判定と同じく、休場の時間を詰める）
+        times: list[datetime] = sorted({dt for s in series for dt, _d, _iv in s["points"]})
+        index: dict[datetime, int] = {dt: i for i, dt in enumerate(times)}
+        self._iv_hist_times = times
+
+        ax = fig.add_subplot(111)
+        fig.subplots_adjust(left=0.03, right=0.86, top=0.93, bottom=0.10)
+        ax.yaxis.tick_right()
+        ax.yaxis.set_label_position("right")
+
+        # セッションの変わり目（日中 08:45 / 夜間 17:00 の開始）に縦線
+        for i in range(1, len(times)):
+            if jpx_session_key(times[i]) != jpx_session_key(times[i - 1]):
+                day: bool = jpx_session_key(times[i])[1]
+                ax.axvline(
+                    i - 0.5, color="#888888" if day else "#555555",
+                    linewidth=0.8, linestyle="--", zorder=1,
+                )
+
+        all_values: list[float] = []
+        handles: list = []
+        call_n: int = 0
+        put_n: int = 0
+        for s in series:
+            if s.get("is_vi"):
+                color: str = self.IV_HIST_VI_COLOR
+            elif s["is_call"]:
+                color = self.IV_HIST_CALL_COLORS[call_n % len(self.IV_HIST_CALL_COLORS)]
+                call_n += 1
+            else:
+                color = self.IV_HIST_PUT_COLORS[put_n % len(self.IV_HIST_PUT_COLORS)]
+                put_n += 1
+            s["color"] = color
+            xs: list[int] = [index[dt] for dt, _d, _iv in s["points"]]
+            ys: list[float] = [d for _dt, d, _iv in s["points"]]
+            all_values.extend(ys)
+            ax.plot(xs, ys, color=color, linewidth=1.5, zorder=2.5)
+            ax.plot(xs, ys, linestyle="none", color=color,
+                    marker=".", markersize=3, zorder=2.5)
+            # 建時刻（線の始まり）は白抜きの丸
+            ax.plot([xs[0]], [0.0], linestyle="none", marker="o", markersize=6,
+                    markerfacecolor="none", markeredgecolor=color,
+                    markeredgewidth=1.2, zorder=2.6)
+            # 最新値は右の目盛りの位置にタグで出す
+            ax.annotate(
+                f"{ys[-1]:+.2f}",
+                xy=(1.0, ys[-1]), xycoords=ax.get_yaxis_transform(),
+                xytext=(3, 0), textcoords="offset points",
+                ha="left", va="center", color="#101418", fontsize=9,
+                bbox=dict(boxstyle="square,pad=0.25", fc=color, ec="none"),
+                annotation_clip=False, zorder=6,
+            )
+            handles.append(Line2D(
+                [], [], color=color, linewidth=1.5, marker=".", markersize=3,
+                label=(
+                    f"{s['label']}  {'基準VI' if s.get('is_vi') else '基準IV'} "
+                    f"{s['base']:.2f}%（{s['start'].strftime('%m/%d %H:%M')}）"
+                ),
+            ))
+
+        # ---- 全上向き: 表示中の線がすべて N 点前より上がっている時間帯を塗る。
+        # 塗りの始まりが「そろって上がり出した」所（買いの目安）、終わりが
+        # 「どれかが上がらなくなった」所（決済の目安）。
+        self._iv_hist_up = []
+        if self.iv_hist_up_check.isChecked():
+            up: list[bool] = self._iv_hist_up_mask(
+                series, index, len(times), self.iv_hist_up_spin.value()
+            )
+            self._iv_hist_up = up
+            i = 0
+            while i < len(up):
+                if not up[i]:
+                    i += 1
+                    continue
+                j = i
+                while j + 1 < len(up) and up[j + 1]:
+                    j += 1
+                ax.axvspan(i - 0.5, j + 0.5, color="#00ff80", alpha=0.2,
+                           linewidth=0, zorder=0.5)
+                # 始まり（▲）と終わり（▼）。終わりは最後の点まで続いているなら
+                # まだ上向き中なので付けない。
+                ax.annotate("▲", xy=(i - 0.5, 0), xycoords=("data", "axes fraction"),
+                            xytext=(0, 2), textcoords="offset points",
+                            ha="center", va="bottom", color="#00ff80",
+                            fontsize=8, zorder=4)
+                if j < len(up) - 1:
+                    ax.annotate("▼", xy=(j + 0.5, 0), xycoords=("data", "axes fraction"),
+                                xytext=(0, 2), textcoords="offset points",
+                                ha="center", va="bottom", color="#ff6060",
+                                fontsize=8, zorder=4)
+                i = j + 1
+            handles.append(Patch(
+                facecolor=to_rgba("#00ff80", 0.25), edgecolor="none",
+                label=f"全上向き（N={self.iv_hist_up_spin.value()}点前比）",
+            ))
+
+        # ±0.5σ（エントリー判定・株価チャートと同じ）: ATM IV / √252 の半分。
+        # 先頭の系列の限月の、今のATM IVで引く。
+        portfolio: PortfolioData = self.option_engine.get_portfolio(self.portfolio_name)
+        chain: ChainData | None = portfolio.chains.get(series[0]["chain_symbol"])
+        atm_iv: float = 0.0
+        if chain is not None and chain.atm_index:
+            atm_call = chain.calls.get(chain.atm_index)
+            atm_put = chain.puts.get(chain.atm_index)
+            ivs = [o.mid_impv for o in (atm_call, atm_put) if o is not None and o.mid_impv]
+            if ivs:
+                atm_iv = sum(ivs) / len(ivs) * 100
+        if atm_iv:
+            half: float = atm_iv / (252 ** 0.5) * 0.5
+            for y, text in ((half, "+0.5σ"), (-half, "-0.5σ")):
+                ax.axhline(y, color="#ffffff", linewidth=1.0, linestyle="--",
+                           alpha=0.75, zorder=3)
+                ax.annotate(
+                    text, xy=(0, y), xytext=(6, 0), textcoords="offset points",
+                    color="#dddddd", fontsize=8, va="center", ha="left", zorder=4,
+                )
+                all_values.append(y)
+
+        # 0の線（＝建IV）: エントリー判定と同じ灰色の実線
+        ax.axhline(0, color="#aaaaaa", linewidth=1.5, linestyle="-", zorder=2.8)
+
+        span: float = max((abs(v) for v in all_values), default=1.0) or 1.0
+        lo_v: float = min(all_values, default=0.0)
+        hi_v: float = max(all_values, default=0.0)
+        ax.set_ylim(min(0.0, lo_v) - span * 0.12, max(0.0, hi_v) + span * 0.25)
+        ax.set_xlim(-0.5, max(len(times) - 0.5, 0.5))
+
+        step: int = max(1, math.ceil(len(times) / 8))
+        ticks: list[int] = list(range(0, len(times), step))
+        ax.set_xticks(ticks)
+        ax.set_xticklabels(
+            [times[i].strftime("%m/%d\n%H:%M") for i in ticks], fontsize=8
+        )
+
+        ax.set_axisbelow(True)
+        # 右の目盛りの外に最新値のタグが並ぶので、軸ラベルはその外へ
+        ax.set_ylabel("建IV比 IV", color="#cccccc", fontsize=10, labelpad=40)
+        ax.tick_params(labelsize=8)
+        ax.grid(True, axis="y", alpha=0.12)
+        for spine in ("top", "left"):
+            ax.spines[spine].set_visible(False)
+        ax.set_title(
+            "建IV比IV（建時刻のIVを0、DBの15分足＋立会中はライブ値）",
+            color="#dddddd", fontsize=11, loc="left", pad=4,
+        )
+        ax.legend(handles=handles, loc="upper left", fontsize=8, framealpha=0.6,
+                  ncol=2, handlelength=1.2, columnspacing=1.0)
+
+        self._iv_hist_vline = ax.axvline(
+            0, color="gray", linewidth=0.8, linestyle="--", visible=False, zorder=5
+        )
+        self.iv_hist_canvas.draw_idle()
+        self._set_iv_hist_label(len(times) - 1)
+
+    @staticmethod
+    def _iv_hist_up_mask(
+        series: list[dict], index: dict, count: int, n: int
+    ) -> list[bool]:
+        """各時刻で、すべての系列が n 点前より上がっているか。
+
+        系列ごとに点の無い時刻は前後の点から直線で埋める（行使価格によっては
+        15分足が飛び飛びで、埋めないと上向きの区間が途切れるため）。系列が
+        まだ始まっていない／もう終わった時刻はその系列を判定に入れない。
+        判定に入る系列が1本も無い時刻は False。
+        """
+        filled: list[np.ndarray] = []
+        for s in series:
+            xs = np.array([index[dt] for dt, _d, _v in s["points"]], dtype=float)
+            ys = np.array([d for _dt, d, _v in s["points"]], dtype=float)
+            row = np.full(count, np.nan)
+            lo, hi = int(xs.min()), int(xs.max())
+            grid = np.arange(lo, hi + 1, dtype=float)
+            row[lo:hi + 1] = np.interp(grid, xs, ys)
+            filled.append(row)
+
+        up: list[bool] = [False] * count
+        for i in range(n, count):
+            judged: int = 0
+            ok: bool = True
+            for row in filled:
+                now_v, prev_v = row[i], row[i - n]
+                if np.isnan(now_v) or np.isnan(prev_v):
+                    continue
+                judged += 1
+                if not now_v > prev_v:
+                    ok = False
+                    break
+            up[i] = ok and judged > 0
+        return up
+
+    def _set_iv_hist_label(self, ix: int) -> None:
+        """ix 番目の時刻の各系列の値（建IV比 と IV）を上のラベルに出す。"""
+        if not self._iv_hist_times:
+            return
+        dt: datetime = self._iv_hist_times[ix]
+        parts: list[str] = [dt.strftime("%m/%d %H:%M")]
+        if self._iv_hist_up and ix < len(self._iv_hist_up):
+            parts.append(
+                "<b style='color:#00ff80'>▲全上向き</b>" if self._iv_hist_up[ix]
+                else "<span style='color:#888888'>―</span>"
+            )
+        for s in self._iv_hist_series:
+            # その時刻以前で一番新しい点
+            value = None
+            for p_dt, d, iv in s["points"]:
+                if p_dt > dt:
+                    break
+                value = (d, iv)
+            if value is None:
+                continue
+            parts.append(
+                f"<span style='color:{s.get('color', '#ffffff')}'>"
+                f"{s['label']}: {value[0]:+.2f} "
+                f"（{'VI' if s.get('is_vi') else 'IV'} {value[1]:.2f}%）</span>"
+            )
+        self.iv_hist_label.setText("　".join(parts))
+
+    def _on_iv_hist_mouse_move(self, event) -> None:
+        if not self._iv_hist_times or self._iv_hist_vline is None:
+            return
+        if not event.inaxes or event.xdata is None:
+            self._iv_hist_vline.set_visible(False)
+            self._set_iv_hist_label(len(self._iv_hist_times) - 1)
+            self.iv_hist_canvas.draw_idle()
+            return
+        ix: int = min(max(int(round(event.xdata)), 0), len(self._iv_hist_times) - 1)
+        self._iv_hist_vline.set_xdata([ix, ix])
+        self._iv_hist_vline.set_visible(True)
+        self._set_iv_hist_label(ix)
+        self.iv_hist_canvas.draw_idle()
 
     def _resync_sim_instruments(self) -> None:
         """各行の OptionData / UnderlyingData を、今エンジンにある実体に繋ぎ直す。
