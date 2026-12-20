@@ -8754,7 +8754,9 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self._iv_hist_times: list[datetime] = []
         self._iv_hist_series: list[dict] = []
         self._iv_hist_up: list[bool] = []
-        self._iv_hist_vline = None
+        self._iv_hist_candles: dict = {}
+        self._iv_hist_now_dt: datetime | None = None
+        self._iv_hist_vline: list = []
 
         self.init_ui()
         self._load_settings()
@@ -8794,18 +8796,18 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self.sim_futures_month_combo: QtWidgets.QComboBox = QtWidgets.QComboBox()
         self.sim_futures_month_combo.setFixedWidth(120)
         self.sim_futures_month_combo.setToolTip(
-            "先物追加で建てる限月。OP側の限月とは別に選べます。"
+            "セット追加で建てる先物の限月。OP側の限月とは別に選べます。"
         )
 
-        # Lots spinbox for OP追加
+        # セット追加で使うOPの枚数
         self.sim_lots_spin: QtWidgets.QSpinBox = QtWidgets.QSpinBox()
         self.sim_lots_spin.setRange(-999, 999)
-        self.sim_lots_spin.setValue(5)
+        self.sim_lots_spin.setValue(3)
 
-        # Lots spinbox for 先物追加
+        # セット追加で使う先物の枚数
         self.sim_futures_lots_spin: QtWidgets.QSpinBox = QtWidgets.QSpinBox()
         self.sim_futures_lots_spin.setRange(-999, 999)
-        self.sim_futures_lots_spin.setValue(-5)
+        self.sim_futures_lots_spin.setValue(-3)
 
         # Total P&L label (unrealized: open + enabled)
         self.sim_total_pnl_label: QtWidgets.QLabel = QtWidgets.QLabel("合計損益: ---")
@@ -8867,10 +8869,6 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self.sim_set_delegate.last_column = len(sim_table_headers) - 1
         self.sim_table.setItemDelegate(self.sim_set_delegate)
 
-        add_btn: QtWidgets.QPushButton = QtWidgets.QPushButton("OP追加")
-        add_btn.clicked.connect(self._add_sim_row)
-        add_futures_btn: QtWidgets.QPushButton = QtWidgets.QPushButton("先物追加")
-        add_futures_btn.clicked.connect(self._add_sim_futures_row)
         preset_d01_btn: QtWidgets.QPushButton = QtWidgets.QPushButton("Δ0.1セット")
         preset_d01_btn.setToolTip(
             "Δ0.1 の2組4本だけを積みます。\n"
@@ -8879,6 +8877,14 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             "枚数は左の指定どおりです。"
         )
         preset_d01_btn.clicked.connect(lambda: self._add_sim_preset_set("d01"))
+        preset_d01_op_btn: QtWidgets.QPushButton = QtWidgets.QPushButton("Δ0.1 OPのみ")
+        preset_d01_op_btn.setToolTip(
+            "オプションだけを2本積みます（先物は付けません）。\n"
+            "  Δ0.1 コール買い\n"
+            "  Δ0.1 プット買い\n"
+            "枚数は左のOPの枚数の指定どおりです（既定3枚）。"
+        )
+        preset_d01_op_btn.clicked.connect(lambda: self._add_sim_preset_set("d01op"))
         preset_d002_btn: QtWidgets.QPushButton = QtWidgets.QPushButton("Δ0.15セット")
         preset_d002_btn.setToolTip(
             "オプションだけを2本積みます（先物は付けません）。\n"
@@ -8919,9 +8925,8 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         # buttons by the stretch, to avoid an accidental click.
         sim_param_hbox.addWidget(rss_clear_btn)
         sim_param_hbox.addStretch()
-        sim_param_hbox.addWidget(add_btn)
-        sim_param_hbox.addWidget(add_futures_btn)
         sim_param_hbox.addWidget(preset_d01_btn)
+        sim_param_hbox.addWidget(preset_d01_op_btn)
         sim_param_hbox.addWidget(preset_d002_btn)
         sim_param_hbox.addWidget(del_btn)
         sim_param_hbox.addWidget(rss_btn)
@@ -9091,6 +9096,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         # 損益のすぐ右に置く
         self.chart_tabs.insertTab(1, self.iv_hist_widget, "IV推移")
         self.iv_hist_canvas.mpl_connect("motion_notify_event", self._on_iv_hist_mouse_move)
+        self.iv_hist_canvas.mpl_connect("resize_event", self._on_iv_hist_resize)
         self.chart_tabs.currentChanged.connect(self._on_chart_tab_changed)
 
         # Crosshair cursor setup — elements are created per-axis after each redraw
@@ -9462,7 +9468,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         # 種類を選んだ時点で先物の枚数をその向きの既定に寄せる（手で直せる）。
         spin = getattr(self, "sim_futures_lots_spin", None)
         if spin is not None:
-            spin.setValue(5 if self.sim_cp_combo.currentText() == "プット" else -5)
+            spin.setValue(3 if self.sim_cp_combo.currentText() == "プット" else -3)
         self._populate_strikes()
 
     def _populate_strikes(self) -> None:
@@ -9486,39 +9492,15 @@ class PayoffDiagramChart(QtWidgets.QWidget):
     PRESET_TITLES: dict = {
         "all": "セット追加",
         "d01": "Δ0.1セット",
+        "d01op": "Δ0.1 OPのみ",
         "d002": "Δ0.15セット",
     }
-
-    def _add_sim_row(self) -> None:
-        """Add an option position from live data."""
-        chain_symbol: str = self.sim_month_combo.currentData()
-        if not chain_symbol:
-            return
-        portfolio: PortfolioData = self.option_engine.get_portfolio(self.portfolio_name)
-        chain: ChainData | None = portfolio.chains.get(chain_symbol)
-        if not chain:
-            return
-        index: str = self.sim_strike_combo.currentData()
-        if not index:
-            return
-        is_call: bool = self.sim_cp_combo.currentText() == "コール"
-        options_dict = chain.calls if is_call else chain.puts
-        option: OptionData | None = options_dict.get(index)
-        if not option:
-            return
-        lots: int = self.sim_lots_spin.value()
-        if lots == 0:
-            return
-        self.sim_positions.append(
-            self._make_option_position(chain_symbol, option, lots)
-        )
-        self._refresh_sim_table()
 
     @staticmethod
     def _make_option_position(
         chain_symbol: str, option: OptionData, lots: int
     ) -> dict:
-        """オプション建玉1本ぶんの辞書。OP追加とセット追加で共用する。"""
+        """オプション建玉1本ぶんの辞書。セット追加で使う。"""
         cp_str: str = "C" if option.option_type > 0 else "P"
         entry_underlying: float = option.underlying.mid_price if option.underlying else 0
         return {
@@ -9549,36 +9531,12 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             "close_price": 0.0,
         }
 
-    def _add_sim_futures_row(self) -> None:
-        """Add a futures position from the chain's underlying."""
-        # 先物はOP側ではなく、先物用に選んだ限月の原資産を使う。
-        chain_symbol: str = (
-            self.sim_futures_month_combo.currentData()
-            or self.sim_month_combo.currentData()
-        )
-        if not chain_symbol:
-            return
-        portfolio: PortfolioData = self.option_engine.get_portfolio(self.portfolio_name)
-        chain: ChainData | None = portfolio.chains.get(chain_symbol)
-        if not chain or not chain.underlying:
-            return
-        underlying: UnderlyingData = chain.underlying
-        lots: int = self.sim_futures_lots_spin.value()
-        if lots == 0:
-            return
-
-        self.sim_positions.append(self._make_futures_position(
-            chain_symbol, underlying, lots,
-            self.sim_futures_type_combo.currentText(),
-        ))
-        self._refresh_sim_table()
-
     @staticmethod
     def _make_futures_position(
         chain_symbol: str, underlying: UnderlyingData, lots: int,
         futures_type: str
     ) -> dict:
-        """先物建玉1本ぶんの辞書。先物追加とセット追加で共用する。"""
+        """先物建玉1本ぶんの辞書。セット追加で使う。"""
         futures_multiplier: float = 0.1 if futures_type == "先物ミニ" else 1.0
         return {
             "option_data": None,
@@ -9617,6 +9575,9 @@ class PayoffDiagramChart(QtWidgets.QWidget):
 
         kind が "d01" なら上の2組だけを積む。
 
+        kind が "d01op"（Δ0.1 OPのみ）なら先物は付けず、Δ0.1 のコール・プットを
+        n 枚ずつ積む。
+
         kind が "d002"（Δ0.15セット）なら先物は付けず、OPだけを固定枚数で積む:
           Δ0.08 コール買い ×4
           Δ0.15 プット買い ×2
@@ -9642,8 +9603,8 @@ class PayoffDiagramChart(QtWidgets.QWidget):
 
         underlying: UnderlyingData = fut_chain.underlying
         futures_type: str = self.sim_futures_type_combo.currentText()
-        lots: int = abs(self.sim_lots_spin.value()) or 5
-        fut_lots: int = abs(self.sim_futures_lots_spin.value()) or 5
+        lots: int = abs(self.sim_lots_spin.value()) or 3
+        fut_lots: int = abs(self.sim_futures_lots_spin.value()) or 3
         futures_delta: float = (
             underlying.size * (0.1 if futures_type == "先物ミニ" else 1.0) * fut_lots
         )
@@ -9659,6 +9620,13 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             ("d002", "Δ0.08 コール", op_chain.delta002_c_strike, calls, -1, futures_delta),
             ("d002", "Δ0.15 プット", op_chain.delta002_p_strike, puts, +1, futures_delta),
         ]
+        if kind == "d01op":
+            # Δ0.1 OPのみ: Δ0.1 のコール・プットを OP の枚数ずつ。先物は付けない。
+            self._add_sim_option_only_set(title, op_symbol, [
+                ("Δ0.1 コール", op_chain.eris_c_strike, calls, lots),
+                ("Δ0.1 プット", op_chain.eris_p_strike, puts, lots),
+            ])
+            return
         if kind == "d002":
             # Δ0.15セット: OPだけ、固定枚数（コール4枚・プット2枚）。先物は付けない。
             self._add_sim_option_only_set(title, op_symbol, [
@@ -10054,14 +10022,29 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         # column pairs option ↔ future correctly. Stable within equal times.
         specs.sort(key=lambda sp: sp["entry_dt"])
 
-        # 取込のたびにRSS行は作り直すので、前回の取込で記録した建てた時点の先物
-        # 価格は、同じ約定（銘柄・建値・約定日時）の行から引き継ぐ。引き継がないと
-        # 取込のたびに 先物差 が 0 に戻ってしまう。
-        prev_fut_prices: dict = {}
+        # 取込のたびにRSS行は作り直すので、前回の取込で記録した「建てた時点」の
+        # 値（建時刻・建IV・建てた時点の先物・建Δ等）は、同じ約定（銘柄・建値・
+        # 約定日時）の行から引き継ぐ。引き継がないと、転売・買戻で一部が決済され
+        # 行が分かれたり作り直されたりするたびに、残っている建玉の建時刻・建IV・
+        # 先物差 が取込時点の値に戻ってしまう。初めて見る約定だけ今の値で建てる。
+        carry_fields: tuple = (
+            "entry_time", "entry_iv", "entry_futures_price", "entry_underlying",
+            "entry_tte", "entry_delta", "entry_gamma", "entry_theta", "entry_vega",
+        )
+        prev_entries: dict = {}
         for p in self.sim_positions:
-            if p.get("rss_imported") and p.get("entry_futures_price"):
+            if p.get("rss_imported") and p.get("entry_time"):
                 key = (p.get("vt_symbol", ""), p.get("entry_price"), p.get("rss_entry_dt", ""))
-                prev_fut_prices.setdefault(key, p["entry_futures_price"])
+                prev_entries.setdefault(
+                    key, {f: p[f] for f in carry_fields if f in p}
+                )
+
+        def _rss_entry_dt_str(spec: dict) -> str:
+            entry_dt = spec.get("entry_dt")
+            return (
+                entry_dt.isoformat()
+                if isinstance(entry_dt, datetime) and entry_dt != datetime.min else ""
+            )
 
         # Replace RSS-imported rows, keep manual ones.
         self.sim_positions = [p for p in self.sim_positions if not p.get("rss_imported")]
@@ -10090,16 +10073,12 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                     skipped.append(f"{info['raw']} (行使価格{info['strike']}未検出)")
                     continue
                 entry_underlying = option.underlying.mid_price if option.underlying else 0
-                entry_dt = spec.get("entry_dt")
-                rss_entry_dt: str = (
-                    entry_dt.isoformat()
-                    if isinstance(entry_dt, datetime) and entry_dt != datetime.min else ""
+                rss_entry_dt: str = _rss_entry_dt_str(spec)
+                prev: dict = prev_entries.get(
+                    (option.vt_symbol, spec["entry_price"], rss_entry_dt), {}
                 )
-                entry_futures_price: float = prev_fut_prices.get(
-                    (option.vt_symbol, spec["entry_price"], rss_entry_dt)
-                ) or self._option_futures_price(option)
-                self.sim_positions.append({
-                    "entry_futures_price": entry_futures_price,
+                row: dict = {
+                    "entry_futures_price": self._option_futures_price(option),
                     "rss_entry_dt": rss_entry_dt,
                     "option_data": option,
                     "underlying_data": None,
@@ -10126,7 +10105,11 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                     "fee": spec["fee"],
                     "rss_imported": True,
                     "rss_batch": 0,
-                })
+                }
+                # 前回の取込にあった約定なら、建てた時点の値をそのまま使う
+                # （0 や空で記録されていたものは今の値で埋める）。
+                row.update({f: v for f, v in prev.items() if v})
+                self.sim_positions.append(row)
             else:  # futures
                 underlying = chain.underlying
                 if underlying is None:
@@ -10134,7 +10117,12 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                     continue
                 futures_multiplier = 0.1 if info["is_mini"] else 1.0
                 futures_type = "先物ミニ" if info["is_mini"] else "先物ラージ"
+                rss_entry_dt = _rss_entry_dt_str(spec)
+                prev = prev_entries.get(
+                    (underlying.vt_symbol, spec["entry_price"], rss_entry_dt), {}
+                )
                 self.sim_positions.append({
+                    "rss_entry_dt": rss_entry_dt,
                     "option_data": None,
                     "underlying_data": underlying,
                     "chain_symbol": chain_symbol,
@@ -10146,7 +10134,8 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                     "entry_iv": 0,
                     "entry_underlying": spec["entry_price"],
                     "entry_tte": 0,
-                    "entry_time": datetime.now().isoformat(),
+                    # 先物は建時刻だけ引き継ぐ（他は建値から決まる）
+                    "entry_time": prev.get("entry_time") or datetime.now().isoformat(),
                     "entry_delta": underlying.size * futures_multiplier,
                     "entry_gamma": 0,
                     "entry_theta": 0,
@@ -10675,6 +10664,56 @@ class PayoffDiagramChart(QtWidgets.QWidget):
     IV_HIST_CALL_COLORS: tuple = ("#ff4040", "#ffa500", "#ff9090", "#ffff00")
     IV_HIST_PUT_COLORS: tuple = ("#4bffff", "#9b7bff", "#00ff80", "#6f9bff")
 
+    def _iv_hist_margins(self) -> dict:
+        """図の余白をピクセルで決める（割合だと窓を広げるほど余白も太る）。
+        右は目盛りの数字と最新値のタグの分、下は2行の時刻の分だけ。"""
+        fig: Figure = self.iv_hist_fig
+        w_px: float = max(1.0, fig.get_size_inches()[0] * fig.dpi)
+        h_px: float = max(1.0, fig.get_size_inches()[1] * fig.dpi)
+        return {
+            "left": min(0.05, 4.0 / w_px),
+            "right": 1.0 - min(0.3, 84.0 / w_px),
+            "top": 1.0 - min(0.1, 4.0 / h_px),
+            "bottom": min(0.3, 36.0 / h_px),
+        }
+
+    def _on_iv_hist_resize(self, _event) -> None:
+        """窓の大きさが変わったら余白をピクセルで合わせ直す。"""
+        gs = getattr(self, "_iv_hist_gs", None)
+        if gs is not None:
+            gs.set_height_ratios(self._iv_hist_height_ratios())
+            gs.update(**self._iv_hist_margins())
+            # gs.update だけでは軸が置き直されないことがある（matplotlib 3.10）
+            # ので、各パネルの位置を gridspec から明示的に入れ直す。
+            for panel in self.iv_hist_fig.axes:
+                spec = panel.get_subplotspec()
+                if spec is not None and spec.get_gridspec() is gs:
+                    panel.set_position(spec.get_position(self.iv_hist_fig))
+            self.iv_hist_canvas.draw_idle()
+
+    # 先物パネルの高さ（px）。窓の高さを変えても先物は太らず、IVが伸び縮みする。
+    IV_HIST_FUT_PX: float = 500.0
+    # 窓が低いときでも IV パネルに最低これだけは残す（px）
+    IV_HIST_IV_MIN_PX: float = 150.0
+
+    def _iv_hist_height_ratios(self) -> list[float]:
+        """[IVパネル, 先物パネル] の高さの比。先物は IV_HIST_FUT_PX で固定。
+        窓が低くて入りきらないときは、IVパネルに IV_HIST_IV_MIN_PX を残して
+        先物の方を縮める（それでも足りなければ半分ずつ）。"""
+        fig: Figure = self.iv_hist_fig
+        h_px: float = max(1.0, fig.get_size_inches()[1] * fig.dpi)
+        m: dict = self._iv_hist_margins()
+        panel_px: float = max(2.0, h_px * (m["top"] - m["bottom"]))
+        fut_px: float = min(
+            self.IV_HIST_FUT_PX,
+            max(panel_px - self.IV_HIST_IV_MIN_PX, panel_px * 0.5),
+        )
+        return [panel_px - fut_px, fut_px]
+
+    def _iv_hist_now(self) -> datetime:
+        """今の描画で使う「今」。描画の初めに1回だけ決める。"""
+        return self._iv_hist_now_dt or datetime.now(DB_TZ)
+
     def _iv_hist_tab_shown(self) -> bool:
         return self.chart_tabs.currentWidget() is self.iv_hist_widget
 
@@ -10763,7 +10802,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             return None
         symbol: str = self._position_db_symbol(pos)
         cache: dict = self._load_iv_hist_bars(symbol, start)
-        now: datetime = datetime.now(DB_TZ)
+        now: datetime = self._iv_hist_now()
         floor_start: datetime = start.replace(
             minute=start.minute - start.minute % 15, second=0, microsecond=0
         )
@@ -10819,7 +10858,10 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         now_ts: float = datetime.now().timestamp()
         cache: dict | None = self._iv_hist_cache.get(("vi", symbol))
         if cache is None or load_start < cache["start"]:
-            cache = {"start": load_start, "ivs": {}, "last_dt": None, "loaded": 0.0}
+            cache = {
+                "start": load_start, "ivs": {}, "ohlc": {},
+                "last_dt": None, "loaded": 0.0,
+            }
             self._iv_hist_cache[("vi", symbol)] = cache
         elif now_ts - cache["loaded"] < self.IV_HIST_DB_INTERVAL:
             return cache
@@ -10832,14 +10874,63 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         except Exception:
             bars = []
         for bar in bars:
+            # 同じ分足から先物の四本値も取る（IV推移の下の先物パネル用）
+            if bar.close_price > 0 and bar.open_price > 0:
+                cache["ohlc"][bar.datetime] = (
+                    bar.open_price, bar.high_price, bar.low_price, bar.close_price,
+                )
             vi = getattr(bar, "n225_vi", 0)
-            if not vi or vi <= 0:
-                continue
-            cache["ivs"][bar.datetime] = vi
+            if vi and vi > 0:
+                cache["ivs"][bar.datetime] = vi
             if cache["last_dt"] is None or bar.datetime > cache["last_dt"]:
                 cache["last_dt"] = bar.datetime
         cache["loaded"] = now_ts
         return cache
+
+    def _build_iv_hist_futures(
+        self, series: list[dict], live_ok: bool
+    ) -> dict[datetime, tuple[float, float, float, float]]:
+        """IV推移の横軸に合わせた先物の15分足。鍵は足の終わりの時刻（IVの点と
+        同じ。形成中の足は今の時刻）。先物は一番早い建時刻の行の限月。"""
+        first: dict = min(series, key=lambda s: s["start"])
+        start: datetime = first["start"]
+        symbol: str = first["chain_symbol"].split(".")[0]
+        cache: dict = self._load_iv_hist_vi(symbol, start)
+        floor_start: datetime = start.replace(
+            minute=start.minute - start.minute % 15, second=0, microsecond=0
+        )
+        now: datetime = self._iv_hist_now()
+
+        candles: dict[datetime, list[float]] = {}
+        for dt in sorted(cache["ohlc"]):
+            if dt < floor_start:
+                continue
+            o, h, low, c = cache["ohlc"][dt]
+            floor: datetime = dt.replace(minute=dt.minute - dt.minute % 15)
+            key: datetime = min(floor + timedelta(minutes=15), now)
+            candle = candles.get(key)
+            if candle is None:
+                candles[key] = [o, h, low, c]
+            else:
+                candle[1] = max(candle[1], h)
+                candle[2] = min(candle[2], low)
+                candle[3] = c
+
+        # 立会中は、形成中の足（まだDBに無い今の1分）をティックの値で伸ばす
+        if live_ok:
+            portfolio: PortfolioData = self.option_engine.get_portfolio(self.portfolio_name)
+            chain: ChainData | None = portfolio.chains.get(first["chain_symbol"])
+            underlying = getattr(chain, "underlying", None)
+            price: float = getattr(underlying, "mid_price", 0) or 0.0
+            if price:
+                candle = candles.get(now)
+                if candle is None:
+                    candles[now] = [price, price, price, price]
+                else:
+                    candle[1] = max(candle[1], price)
+                    candle[2] = min(candle[2], price)
+                    candle[3] = price
+        return {k: tuple(v) for k, v in candles.items()}
 
     def _build_iv_hist_vi_series(self, series: list[dict], live_ok: bool) -> dict | None:
         """日経VIの系列。始まりは選んだ行のうち一番早い建時刻で、その時刻の
@@ -10865,7 +10956,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             tick = getattr(getattr(chain, "underlying", None), "tick", None)
             live_vi = getattr(tick, "n225_vi", 0) or 0.0
 
-        now: datetime = datetime.now(DB_TZ)
+        now: datetime = self._iv_hist_now()
         buckets: dict[datetime, float] = {}       # 15分足の終わり → その中で最後のVI
         for dt in times:
             if dt <= start:
@@ -10897,28 +10988,36 @@ class PayoffDiagramChart(QtWidgets.QWidget):
 
     def _update_iv_history_chart(self) -> None:
         """IV推移タブを描く。中身が前回と同じなら描き直さない（毎秒の更新用）。"""
+        # 1回の描画で全系列が同じ「今」を使う（ライブの点が同じ横位置に並ぶ）
+        self._iv_hist_now_dt = datetime.now(DB_TZ)
         positions: list[dict] = self._selected_option_positions()
         live_ok: bool = self._market_open()
         series: list[dict] = [
             s for s in (self._build_iv_hist_series(p, live_ok) for p in positions) if s
         ]
+        # 先物の15分足（VIを足す前の、オプションの系列で一番早い建時刻から）
+        candles: dict = self._build_iv_hist_futures(series, live_ok) if series else {}
         if series and self.iv_hist_vi_check.isChecked():
             vi_series: dict | None = self._build_iv_hist_vi_series(series, live_ok)
             if vi_series:
                 series.append(vi_series)
         signature: tuple = tuple(
             (s["label"], s["base"], tuple(s["points"])) for s in series
-        ) + ((self.iv_hist_up_check.isChecked(), self.iv_hist_up_spin.value()),)
+        ) + (
+            (self.iv_hist_up_check.isChecked(), self.iv_hist_up_spin.value()),
+            tuple(sorted(candles.items())),
+        )
         if signature == self._iv_hist_sig:
             return
         self._iv_hist_sig = signature
 
         fig: Figure = self.iv_hist_fig
         fig.clear()
-        self._iv_hist_vline = None
+        self._iv_hist_vline = []
         self._iv_hist_series = series
         self._iv_hist_times = []
         self._iv_hist_up = []
+        self._iv_hist_candles = {}
 
         if not series:
             ax = fig.add_subplot(111)
@@ -10937,23 +11036,40 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             return
 
         # 横軸は時刻の並び（エントリー判定と同じく、休場の時間を詰める）
-        times: list[datetime] = sorted({dt for s in series for dt, _d, _iv in s["points"]})
+        # 先物の足の時刻も入れる（オプションの15分足が抜けている所も詰まらない）
+        times: list[datetime] = sorted(
+            {dt for s in series for dt, _d, _iv in s["points"]} | set(candles)
+        )
         index: dict[datetime, int] = {dt: i for i, dt in enumerate(times)}
         self._iv_hist_times = times
+        self._iv_hist_candles = candles
 
-        ax = fig.add_subplot(111)
-        fig.subplots_adjust(left=0.03, right=0.86, top=0.93, bottom=0.10)
-        ax.yaxis.tick_right()
-        ax.yaxis.set_label_position("right")
+        # 上: 建IV比IV、下: 先物（同じ横軸、隙間なし。エントリー判定と同じ積み方）
+        gs = fig.add_gridspec(
+            2, 1, height_ratios=self._iv_hist_height_ratios(), hspace=0.0,
+            **self._iv_hist_margins()
+        )
+        self._iv_hist_gs = gs
+        ax = fig.add_subplot(gs[0, 0])
+        ax_fut = fig.add_subplot(gs[1, 0], sharex=ax)
+        for panel in (ax, ax_fut):
+            panel.yaxis.tick_right()
+            panel.yaxis.set_label_position("right")
 
-        # セッションの変わり目（日中 08:45 / 夜間 17:00 の開始）に縦線
+        # セッションの変わり目（日中 08:45 / 夜間 17:00 の開始）に縦線。
+        # カーソルの縦線（灰色の破線）と見分けられるよう、実線にして明るくする。
+        # 日中開始は明るいグレー、夜間開始はくすんだ黄色。夜間の黄色は
+        # コールの黄（#ffff00）より暗く彩度を落として、IV の線と区別する。
         for i in range(1, len(times)):
             if jpx_session_key(times[i]) != jpx_session_key(times[i - 1]):
                 day: bool = jpx_session_key(times[i])[1]
-                ax.axvline(
-                    i - 0.5, color="#888888" if day else "#555555",
-                    linewidth=0.8, linestyle="--", zorder=1,
-                )
+                for panel in (ax, ax_fut):
+                    panel.axvline(
+                        i - 0.5, color="#c8c8c8" if day else "#c8b040",
+                        linewidth=1.2, linestyle="-", alpha=0.8, zorder=1,
+                    )
+
+        self._draw_iv_hist_futures(ax_fut, candles, index)
 
         all_values: list[float] = []
         handles: list = []
@@ -11013,8 +11129,9 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 j = i
                 while j + 1 < len(up) and up[j + 1]:
                     j += 1
-                ax.axvspan(i - 0.5, j + 0.5, color="#00ff80", alpha=0.2,
-                           linewidth=0, zorder=0.5)
+                for panel in (ax, ax_fut):
+                    panel.axvspan(i - 0.5, j + 0.5, color="#00ff80", alpha=0.2,
+                                  linewidth=0, zorder=0.5)
                 # 始まり（▲）と終わり（▼）。終わりは最後の点まで続いているなら
                 # まだ上向き中なので付けない。
                 ax.annotate("▲", xy=(i - 0.5, 0), xycoords=("data", "axes fraction"),
@@ -11065,30 +11182,106 @@ class PayoffDiagramChart(QtWidgets.QWidget):
 
         step: int = max(1, math.ceil(len(times) / 8))
         ticks: list[int] = list(range(0, len(times), step))
-        ax.set_xticks(ticks)
-        ax.set_xticklabels(
+        ax_fut.set_xticks(ticks)
+        tick_labels = ax_fut.set_xticklabels(
             [times[i].strftime("%m/%d\n%H:%M") for i in ticks], fontsize=8
         )
+        # 左の余白は詰めてあるので、先頭の時刻は左寄せにして切れないようにする
+        if tick_labels:
+            tick_labels[0].set_horizontalalignment("left")
 
         ax.set_axisbelow(True)
-        # 右の目盛りの外に最新値のタグが並ぶので、軸ラベルはその外へ
-        ax.set_ylabel("建IV比 IV", color="#cccccc", fontsize=10, labelpad=40)
-        ax.tick_params(labelsize=8)
+        ax.tick_params(labelsize=8, labelbottom=False)
         ax.grid(True, axis="y", alpha=0.12)
         for spine in ("top", "left"):
             ax.spines[spine].set_visible(False)
-        ax.set_title(
-            "建IV比IV（建時刻のIVを0、DBの15分足＋立会中はライブ値）",
-            color="#dddddd", fontsize=11, loc="left", pad=4,
+        # 題名・軸ラベルは図の外に余白を取るので、パネルの中に小さく置く
+        ax.text(
+            0.995, 0.99, "建IV比IV（建時刻のIVを0）",
+            transform=ax.transAxes, ha="right", va="top",
+            color="#aaaaaa", fontsize=8, zorder=4,
         )
         ax.legend(handles=handles, loc="upper left", fontsize=8, framealpha=0.6,
                   ncol=2, handlelength=1.2, columnspacing=1.0)
 
-        self._iv_hist_vline = ax.axvline(
-            0, color="gray", linewidth=0.8, linestyle="--", visible=False, zorder=5
-        )
+        # カーソルの縦線は上下のパネルに1本ずつ
+        self._iv_hist_vline = [
+            panel.axvline(0, color="gray", linewidth=0.8, linestyle="--",
+                          visible=False, zorder=5)
+            for panel in (ax, ax_fut)
+        ]
         self.iv_hist_canvas.draw_idle()
         self._set_iv_hist_label(len(times) - 1)
+
+    def _draw_iv_hist_futures(
+        self, ax_fut, candles: dict, index: dict[datetime, int]
+    ) -> None:
+        """先物の15分足。どの足も実体の中心（(始値+終値)/2）を 0 の水平線に
+        そろえて描く。値段の水準は消え、各足の値幅・向き・実体の大きさだけを
+        並べて比べられる。色はエントリー判定と同じ（陽線は赤の塗り、陰線は
+        水色の白抜き）。"""
+        up_color: str = "#ff4b4b"
+        down_color: str = "#4bffff"
+        body_w: float = 0.62
+        wick_segs: list = []
+        wick_colors: list[str] = []
+        filled: list = []
+        hollow: list = []
+        extent: list[float] = []
+        for dt, (o, h, low, c) in candles.items():
+            i = index.get(dt)
+            if i is None:
+                continue
+            mid: float = (o + c) / 2
+            o, h, low, c = o - mid, h - mid, low - mid, c - mid
+            up: bool = c >= o
+            color: str = up_color if up else down_color
+            top: float = max(o, c)
+            bottom: float = min(o, c)
+            if h > top:
+                wick_segs.append([(i, top), (i, h)])
+                wick_colors.append(color)
+            if bottom > low:
+                wick_segs.append([(i, low), (i, bottom)])
+                wick_colors.append(color)
+            top = bottom + max(top - bottom, 0.5)     # 同値の足も細い線で見せる
+            verts = [(i - body_w / 2, bottom), (i + body_w / 2, bottom),
+                     (i + body_w / 2, top), (i - body_w / 2, top)]
+            (filled if up else hollow).append(verts)
+            extent.extend((h, low))
+
+        if wick_segs:
+            ax_fut.add_collection(LineCollection(
+                wick_segs, colors=wick_colors, linewidths=1.0, zorder=2.2
+            ))
+        if filled:
+            ax_fut.add_collection(PolyCollection(
+                filled, facecolors=up_color, edgecolors=up_color,
+                linewidths=1.0, zorder=2.2
+            ))
+        if hollow:
+            ax_fut.add_collection(PolyCollection(
+                hollow, facecolors="#000000", edgecolors=down_color,
+                linewidths=1.0, zorder=2.2
+            ))
+        # 0 の線（＝どの足も実体の中心がここ）
+        ax_fut.axhline(0, color="#aaaaaa", linewidth=1.0, linestyle="-", zorder=2.0)
+
+        span: float = max((abs(v) for v in extent), default=10.0) or 10.0
+        ax_fut.set_ylim(-span * 1.1, span * 1.1)
+        ax_fut.text(
+            0.995, 0.97, "先物15分足（実体の中心を0）",
+            transform=ax_fut.transAxes, ha="right", va="top",
+            color="#aaaaaa", fontsize=8, zorder=4,
+        )
+        ax_fut.tick_params(labelsize=8)
+        ax_fut.grid(True, axis="y", alpha=0.12)
+        ax_fut.set_axisbelow(True)
+        for spine in ("top", "left"):
+            ax_fut.spines[spine].set_visible(False)
+        if not candles:
+            ax_fut.text(0.5, 0.5, "先物の分足がありません", transform=ax_fut.transAxes,
+                        ha="center", va="center", color="#888888", fontsize=10)
 
     @staticmethod
     def _iv_hist_up_mask(
@@ -11151,19 +11344,29 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 f"{s['label']}: {value[0]:+.2f} "
                 f"（{'VI' if s.get('is_vi') else 'IV'} {value[1]:.2f}%）</span>"
             )
+        candle = self._iv_hist_candles.get(dt)
+        if candle:
+            o, h, low, c = candle
+            color: str = "#ff4b4b" if c >= o else "#4bffff"
+            parts.append(
+                f"<span style='color:{color}'>先物 始{o:,.0f} 高{h:,.0f} 安{low:,.0f} "
+                f"終{c:,.0f}（{c - o:+,.0f} / 幅{h - low:,.0f}）</span>"
+            )
         self.iv_hist_label.setText("　".join(parts))
 
     def _on_iv_hist_mouse_move(self, event) -> None:
-        if not self._iv_hist_times or self._iv_hist_vline is None:
+        if not self._iv_hist_times or not self._iv_hist_vline:
             return
         if not event.inaxes or event.xdata is None:
-            self._iv_hist_vline.set_visible(False)
+            for line in self._iv_hist_vline:
+                line.set_visible(False)
             self._set_iv_hist_label(len(self._iv_hist_times) - 1)
             self.iv_hist_canvas.draw_idle()
             return
         ix: int = min(max(int(round(event.xdata)), 0), len(self._iv_hist_times) - 1)
-        self._iv_hist_vline.set_xdata([ix, ix])
-        self._iv_hist_vline.set_visible(True)
+        for line in self._iv_hist_vline:
+            line.set_xdata([ix, ix])
+            line.set_visible(True)
         self._set_iv_hist_label(ix)
         self.iv_hist_canvas.draw_idle()
 
