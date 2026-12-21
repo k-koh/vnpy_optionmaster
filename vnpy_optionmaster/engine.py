@@ -209,11 +209,30 @@ class OptionEngine(BaseEngine):
             end=session_end
         )
 
-        if not bars:
-            print("未加载到上一交易日 日経平均VI指数")
-            return
-        for bar in bars:
-            self.prev_day_vi.add_bar(bar)
+        if bars:
+            for bar in bars:
+                self.prev_day_vi.add_bar(bar)
+        else:
+            # nk-vin1 の分足は 2026-05 以降記録されていない。VI は先物の分足の
+            # n225_vi にも載っているので、同じ期間の最後の先物の足から取る。
+            vi_bar: BarData | None = None
+            for symbol in sorted(self.prev_day_option.op_months):
+                fut_bars = database.load_vi_data(
+                    symbol=symbol,
+                    exchange=Exchange.JPX,
+                    interval=Interval.MINUTE,
+                    start=prev_days_start,
+                    end=session_end
+                )
+                for fut_bar in fut_bars:
+                    if not fut_bar.n225_vi:
+                        continue
+                    if vi_bar is None or fut_bar.datetime > vi_bar.datetime:
+                        vi_bar = fut_bar
+            if vi_bar is None:
+                print("未加载到上一交易日 日経平均VI指数")
+                return
+            self.prev_day_vi.add_vi(vi_bar.datetime, vi_bar.n225_vi)
         self.prev_day_vi.sort_vi_datetime()
 
         dt: datetime = datetime.now(DB_TZ)
