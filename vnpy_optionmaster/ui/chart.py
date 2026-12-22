@@ -8761,6 +8761,13 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self._iv_hist_live_ohlc: dict[tuple, list[float]] = {}
         self._iv_hist_now_dt: datetime | None = None
         self._iv_hist_vline: list = []
+        # カーソルを置いた時刻。ライブの描き直しをまたいで縦線とラベルを残し、
+        # マウスが止まって IV_HIST_CURSOR_HOLD_MS たったら最新に戻す。
+        self._iv_hist_cursor_dt: datetime | None = None
+        self._iv_hist_cursor_timer: QtCore.QTimer = QtCore.QTimer(self)
+        self._iv_hist_cursor_timer.setSingleShot(True)
+        self._iv_hist_cursor_timer.setInterval(self.IV_HIST_CURSOR_HOLD_MS)
+        self._iv_hist_cursor_timer.timeout.connect(self._clear_iv_hist_cursor)
 
         self.init_ui()
         self._load_settings()
@@ -9156,6 +9163,13 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             "1 は今（または直近）のセッションの始まりから。"
         )
         self.iv_hist_ref_sessions_spin.valueChanged.connect(self._on_iv_hist_vi_toggled)
+        # DBの記録を手で直したとき用。ふだんは最後の足からしか読み直さない。
+        self.iv_hist_reload_btn: QtWidgets.QPushButton = QtWidgets.QPushButton("DB更新")
+        self.iv_hist_reload_btn.setToolTip(
+            "DBの15分足IV・先物分足（日経VI）を始めから読み直して描き直します。\n"
+            "DBのオプションの記録を修正・削除したあとに押してください。"
+        )
+        self.iv_hist_reload_btn.clicked.connect(self._on_iv_hist_reload)
         iv_hist_top: QtWidgets.QHBoxLayout = QtWidgets.QHBoxLayout()
         iv_hist_top.addWidget(self.iv_hist_label, stretch=1)
         iv_hist_top.addWidget(self.iv_hist_ref_check)
@@ -9168,6 +9182,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         iv_hist_top.addWidget(self.iv_hist_vi_trend_spin)
         iv_hist_top.addWidget(self.iv_hist_iv_trend_check)
         iv_hist_top.addWidget(self.iv_hist_fut_sigma_check)
+        iv_hist_top.addWidget(self.iv_hist_reload_btn)
         iv_hist_vbox: QtWidgets.QVBoxLayout = QtWidgets.QVBoxLayout()
         iv_hist_vbox.setContentsMargins(0, 0, 0, 0)
         iv_hist_vbox.addLayout(iv_hist_top)
@@ -10789,6 +10804,8 @@ class PayoffDiagramChart(QtWidgets.QWidget):
     # ------------------------------------------------------------------
     # DBの15分足を読み直す間隔（秒）。その間はライブIVだけで最後の点を動かす。
     IV_HIST_DB_INTERVAL: float = 30.0
+    # マウスが止まってから、カーソルの縦線とその時刻の値を残しておく時間（ミリ秒）
+    IV_HIST_CURSOR_HOLD_MS: int = 10_000
     # 何本選んでも見分けられるよう、コールは赤系・プットは青系で順に色を変える
     # 日経VI の線はエントリー判定と同じマゼンタ（コールの色には使わない）
     IV_HIST_VI_COLOR: str = "#ff40ff"
@@ -10803,7 +10820,9 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         h_px: float = max(1.0, fig.get_size_inches()[1] * fig.dpi)
         return {
             "left": min(0.05, 4.0 / w_px),
-            "right": 1.0 - min(0.3, 84.0 / w_px),
+            # 右は「-10.24 (C58.5)」のタグ（100dpi で約 98px）が切れない幅。
+            # 文字は pt なので dpi に合わせて広げる。
+            "right": 1.0 - min(0.3, 106.0 * fig.dpi / 100.0 / w_px),
             "top": 1.0 - min(0.1, 4.0 / h_px),
             "bottom": min(0.3, 36.0 / h_px),
         }
@@ -10969,6 +10988,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         return {
             "label": f"{cp}{int(pos['strike'])} {pos['chain_symbol'].split('.')[0]}",
             "is_call": pos["cp"] > 0,
+            "strike": float(pos["strike"]),
             "base": base,
             "start": start,
             "chain_symbol": pos["chain_symbol"],
@@ -10980,6 +11000,17 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self._iv_hist_sig = None
         if self._iv_hist_tab_shown():
             self._update_iv_history_chart()
+
+    def _on_iv_hist_reload(self) -> None:
+        """DB更新: 覚えている足を捨て、DBから始めから読み直して描き直す。
+        過去の足の修正・削除は、最後の足からの読み直しでは拾えないため。"""
+        self._iv_hist_cache.clear()
+        self._iv_hist_sig = None
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+        try:
+            self._update_iv_history_chart()
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
 
     def _load_iv_hist_vi(self, symbol: str, start: datetime) -> dict:
         """先物分足の日経VI（n225_vi、%単位）を読む。基準（start 時点の値）が
@@ -11399,9 +11430,14 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 ax.plot([xs[0]], [ys[0]], linestyle="none", marker="o", markersize=6,
                         markerfacecolor="none", markeredgecolor=color,
                         markeredgewidth=1.2, zorder=2.6)
-            # 最新値は右の目盛りの位置にタグで出す
+            # 最新値は右の目盛りの位置にタグで出す。オプションは行使価格を
+            # 千円単位で、P/C を頭にして後ろに付ける（+0.24 (P58)、-10.24 (C65)。
+            # 58500 なら (P58.5)）
+            tag_text: str = f"{ys[-1]:+.2f}"
+            if s.get("strike"):
+                tag_text += f" ({'C' if s['is_call'] else 'P'}{s['strike'] / 1000:g})"
             ax.annotate(
-                f"{ys[-1]:+.2f}",
+                tag_text,
                 xy=(1.0, ys[-1]), xycoords=ax.get_yaxis_transform(),
                 xytext=(3, 0), textcoords="offset points",
                 ha="left", va="center", color="#101418", fontsize=9,
@@ -11612,8 +11648,12 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                           visible=False, zorder=5)
             for panel in (ax, ax_fut)
         ]
+        # 描き直しで縦線が作り直されるので、カーソルを残している間は元の時刻に戻す
+        if self._iv_hist_cursor_dt is not None:
+            self._show_iv_hist_cursor(self._iv_hist_nearest_index(self._iv_hist_cursor_dt))
+        else:
+            self._set_iv_hist_label(len(times) - 1)
         self.iv_hist_canvas.draw_idle()
-        self._set_iv_hist_label(len(times) - 1)
 
     @staticmethod
     def _loess(x: np.ndarray, y: np.ndarray, width: int) -> tuple[np.ndarray, np.ndarray]:
@@ -11869,20 +11909,44 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             )
         self.iv_hist_label.setText("　".join(parts))
 
-    def _on_iv_hist_mouse_move(self, event) -> None:
-        if not self._iv_hist_times or not self._iv_hist_vline:
-            return
-        if not event.inaxes or event.xdata is None:
-            for line in self._iv_hist_vline:
-                line.set_visible(False)
-            self._set_iv_hist_label(len(self._iv_hist_times) - 1)
-            self.iv_hist_canvas.draw_idle()
-            return
-        ix: int = min(max(int(round(event.xdata)), 0), len(self._iv_hist_times) - 1)
+    def _iv_hist_nearest_index(self, dt: datetime) -> int:
+        """dt に一番近い時刻の番号（描き直しで横軸の並びが変わっても追える）。"""
+        times: list[datetime] = self._iv_hist_times
+        ix: int = bisect.bisect_left(times, dt)
+        if ix >= len(times):
+            return len(times) - 1
+        if ix > 0 and dt - times[ix - 1] <= times[ix] - dt:
+            return ix - 1
+        return ix
+
+    def _show_iv_hist_cursor(self, ix: int) -> None:
+        """縦線を ix 番目に置き、その時刻の値をラベルに出す。"""
         for line in self._iv_hist_vline:
             line.set_xdata([ix, ix])
             line.set_visible(True)
         self._set_iv_hist_label(ix)
+
+    def _clear_iv_hist_cursor(self) -> None:
+        """縦線を消し、ラベルを最新の値に戻す。"""
+        self._iv_hist_cursor_timer.stop()
+        self._iv_hist_cursor_dt = None
+        if not self._iv_hist_times:
+            return
+        for line in self._iv_hist_vline:
+            line.set_visible(False)
+        self._set_iv_hist_label(len(self._iv_hist_times) - 1)
+        self.iv_hist_canvas.draw_idle()
+
+    def _on_iv_hist_mouse_move(self, event) -> None:
+        if not self._iv_hist_times or not self._iv_hist_vline:
+            return
+        if not event.inaxes or event.xdata is None:
+            self._clear_iv_hist_cursor()
+            return
+        ix: int = min(max(int(round(event.xdata)), 0), len(self._iv_hist_times) - 1)
+        self._iv_hist_cursor_dt = self._iv_hist_times[ix]
+        self._iv_hist_cursor_timer.start()      # 動くたびに数え直す
+        self._show_iv_hist_cursor(ix)
         self.iv_hist_canvas.draw_idle()
 
     def _resync_sim_instruments(self) -> None:
