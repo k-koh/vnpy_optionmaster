@@ -8738,7 +8738,8 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         # only, so we accumulate every unique fill seen across days/clicks here
         # (deduped by signature) and FIFO-reconstruct positions from the whole
         # ledger — this keeps prior-day opens and lets today's 転売 close them.
-        # Each entry: {date, code, name, trade, qty, price, fee, tax}.
+        # Each entry: {date, code, name, trade, qty, price, fee, tax, batch}.
+        # batch は何回目の取込で入った約定か（1〜）。表のグループ分けに使う。
         self._rss_ledger: list[dict] = []
 
         # Real-time update timer
@@ -8908,7 +8909,9 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         rss_btn: QtWidgets.QPushButton = QtWidgets.QPushButton("約定取込(RSS)")
         rss_btn.setToolTip(
             "マーケットスピードII RSS の先物OP約定一覧から建玉を取り込みます。\n"
-            "Excel と マーケットスピードII を起動・ログインしておいてください。"
+            "Excel と マーケットスピードII を起動・ログインしておいてください。\n"
+            "1回の取込で新しく入った建玉は1グループとして枠で囲み、合計損益を\n"
+            "先頭の行に出します。前に取り込んだグループとは混ざりません。"
         )
         rss_btn.clicked.connect(self._import_rss_executions)
         rss_clear_btn: QtWidgets.QPushButton = QtWidgets.QPushButton("RSS履歴クリア")
@@ -10015,6 +10018,10 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         remaining open lots become open rows (→ 合計損益). 手数料+税金 of both
         the open and the close go into the 手数料 column. Previously RSS-imported
         rows are replaced each click; manually-added rows are kept.
+
+        1回の取込で新しく入った約定の建玉は1グループ（rss_batch）になり、表では
+        枠で囲んで 合計損益 をまとめて出す。番号は約定の履歴に残すので、次の
+        取込で行を作り直しても、前のグループとは混ざらない。
         """
         try:
             from .rss_import import read_fop_executions, parse_instrument
@@ -10067,10 +10074,12 @@ class PayoffDiagramChart(QtWidgets.QWidget):
 
         ledger_counts = Counter(_sig(e) for e in self._rss_ledger)
         added_new: int = 0
+        # 今回の取込で新しく入る約定に付けるグループ番号
+        new_batch: int = max((e.get("batch", 0) for e in self._rss_ledger), default=0) + 1
         for ex in executions:
             d = {"date": ex.date, "code": ex.code, "name": ex.name,
                  "trade": ex.trade, "qty": ex.qty, "price": ex.price,
-                 "fee": ex.fee, "tax": ex.tax}
+                 "fee": ex.fee, "tax": ex.tax, "batch": new_batch}
             sig = _sig(d)
             if ledger_counts.get(sig, 0) > 0:
                 ledger_counts[sig] -= 1               # already in the ledger
@@ -10101,13 +10110,13 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                         side_sign: int, info0: dict) -> float:
             """Close q units FIFO from queue, appending 決済み specs; return leftover."""
             while q > 0 and queue:
-                lot = queue[0]                        # [qty, price, fee_per_unit, entry_dt]
+                lot = queue[0]                        # [qty, price, fee_per_unit, entry_dt, batch]
                 m = min(lot[0], q)
                 specs.append({
                     "info": info0, "lots": side_sign * m,
                     "entry_price": lot[1], "closed": True,
                     "close_price": price, "fee": m * lot[2] + m * fpu,
-                    "entry_dt": lot[3],
+                    "entry_dt": lot[3], "batch": lot[4],
                 })
                 lot[0] -= m
                 q -= m
@@ -10117,18 +10126,19 @@ class PayoffDiagramChart(QtWidgets.QWidget):
 
         for ckey, items in groups.items():
             info0 = items[0][1]
-            longs: deque = deque()                    # [qty, price, fee_per_unit, entry_dt]
+            longs: deque = deque()                    # [qty, price, fee_per_unit, entry_dt, batch]
             shorts: deque = deque()
             for d, _info in items:
                 qty = d["qty"]
                 price = d["price"]
                 fpu = (d["fee"] + d["tax"]) / qty if qty else 0.0
                 dt = _exec_dt(d)
+                batch: int = d.get("batch", 0)
                 trade = d["trade"]
                 if trade == "買建":
-                    longs.append([qty, price, fpu, dt])
+                    longs.append([qty, price, fpu, dt, batch])
                 elif trade == "売建":
-                    shorts.append([qty, price, fpu, dt])
+                    shorts.append([qty, price, fpu, dt, batch])
                 elif trade == "転売":                  # close long
                     rem = _fifo_close(longs, qty, price, fpu, +1, info0)
                     if rem > 0:
@@ -10142,17 +10152,19 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 if lot[0] > 0:
                     specs.append({"info": info0, "lots": lot[0], "entry_price": lot[1],
                                   "closed": False, "close_price": 0.0, "fee": lot[0] * lot[2],
-                                  "entry_dt": lot[3]})
+                                  "entry_dt": lot[3], "batch": lot[4]})
             for lot in shorts:
                 if lot[0] > 0:
                     specs.append({"info": info0, "lots": -lot[0], "entry_price": lot[1],
                                   "closed": False, "close_price": 0.0, "fee": lot[0] * lot[2],
-                                  "entry_dt": lot[3]})
+                                  "entry_dt": lot[3], "batch": lot[4]})
 
         # Order specs by the OPEN fill's timestamp so each option and its hedge
         # future (entered back-to-back) stay adjacent → the 合計損益 per-set
         # column pairs option ↔ future correctly. Stable within equal times.
-        specs.sort(key=lambda sp: sp["entry_dt"])
+        # 取込グループを先に並べ、同じグループの行が必ず続くようにする。決済
+        # された行も、建てたときのグループに残る。
+        specs.sort(key=lambda sp: (sp["batch"], sp["entry_dt"]))
 
         # 取込のたびにRSS行は作り直すので、前回の取込で記録した「建てた時点」の
         # 値（建時刻・建IV・建てた時点の先物・建Δ等）は、同じ約定（銘柄・建値・
@@ -10236,7 +10248,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                     "close_price": spec["close_price"],
                     "fee": spec["fee"],
                     "rss_imported": True,
-                    "rss_batch": 0,
+                    "rss_batch": spec["batch"],
                 }
                 # 前回の取込にあった約定なら、建てた時点の値をそのまま使う
                 # （0 や空で記録されていたものは今の値で埋める）。
@@ -10281,7 +10293,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                     "close_price": spec["close_price"],
                     "fee": spec["fee"],
                     "rss_imported": True,
-                    "rss_batch": 0,
+                    "rss_batch": spec["batch"],
                 })
             added += 1
             if is_closed:
@@ -10291,7 +10303,13 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self._save_settings()
 
         # Summary
+        new_rows: int = sum(
+            1 for p in self.sim_positions
+            if p.get("rss_imported") and p.get("rss_batch", 0) == new_batch
+        )
         msg = (f"RSS約定を再構成: {added}件（うち決済み {closed_n}件）。\n"
+               + (f"新しい建玉 {new_rows}件を取込グループ{new_batch}にまとめました。\n"
+                  if new_rows else "") +
                f"今回読込 {len(executions)}件（新規 {added_new}件）/ 累計 {len(self._rss_ledger)}件を保持中。")
         if leftover:
             msg += "\n\n[対応建玉なしの決済 " + str(len(leftover)) + "件]\n" + "\n".join(leftover[:10])
@@ -10614,6 +10632,8 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         # consecutive option rows added together by a セット button (same
         # set_id, no futures row) are one set; a lone option (next row is
         # another option) is its own set; an orphan futures row is its own set.
+        # RSS rows added by the same 約定取込 click (same rss_batch) are one set
+        # however many rows it has; 先物差 is still shown per option+futures pair.
         # Values are shown on the set's leading row.
         #   先物差 (col 11)  = futures leg's (current − entry) in the set
         #   合計損益 (col 12) = sum of the set's rows' P&L
@@ -10630,6 +10650,20 @@ class PayoffDiagramChart(QtWidgets.QWidget):
 
         n_rows: int = len(self.sim_positions)
         row_bounds: dict = {}
+        # 取込グループの番号。手で足した行と、番号を付ける前の取込の行は 0
+        batches: list[int] = [
+            p.get("rss_batch", 0) if p.get("rss_imported") else 0
+            for p in self.sim_positions
+        ]
+
+        def _pair_end(k: int, end: int) -> int:
+            """k 行目から始まる組（OP＋すぐ下の先物、または1行だけ）の次の行。"""
+            paired: bool = (
+                row_is_option[k] and k + 1 < end and not row_is_option[k + 1]
+                and batches[k + 1] == batches[k]
+            )
+            return k + 2 if paired else k + 1
+
         i: int = 0
         while i < n_rows:
             # セットボタンで積んだOPだけの組（set_id が同じで先物の行が無い）:
@@ -10641,15 +10675,16 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 and self.sim_positions[j].get("set_id", "") == set_id
             ):
                 j += 1
-            if j - i > 1:
-                set_rows = list(range(i, j))
-                i = j
-            elif row_is_option[i] and i + 1 < n_rows and not row_is_option[i + 1]:
-                set_rows = [i, i + 1]
-                i += 2
-            else:
-                set_rows = [i]
-                i += 1
+            batch: int = batches[i]
+            if batch:
+                # 同じ取込で入った行は、何行でもまとめて1セットにする。
+                j = i
+                while j < n_rows and batches[j] == batch:
+                    j += 1
+            elif j - i <= 1:
+                j = _pair_end(i, n_rows)
+            set_rows: list[int] = list(range(i, j))
+            i = j
             leader: int = set_rows[0]
 
             # 2行以上がひとまとまりのときだけ枠で囲む。単独の行に枠を
@@ -10659,23 +10694,36 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                     row_bounds[r] = (position == 0, position == len(set_rows) - 1)
 
             # 先物差: futures diff within the set (blank if no futures row)
-            fut_vals: list[float] = [
-                row_fut_diffs[r] for r in set_rows if row_fut_diffs[r] is not None
-            ]
-            if not fut_vals and row_opt_fut_diffs[leader] is not None:
-                # 先物の付いていないOP単独の行: そのOPの先物の値動きで代用する。
-                fut_vals = [row_opt_fut_diffs[leader]]
-            if fut_vals:
-                fut_total: float = sum(fut_vals)
-                self.sim_table.setItem(
-                    leader, 11, _colored_item(f"{fut_total:+.0f}", fut_total)
-                )
+            # 取込グループには建値の違う先物が何本も入りうるので、足さずに
+            # 中の組（OP＋先物）ごとに出す。
+            fut_sets: list[list[int]] = [set_rows]
+            if batch:
+                fut_sets = []
+                k: int = leader
+                while k < j:
+                    k_end: int = _pair_end(k, j)
+                    fut_sets.append(list(range(k, k_end)))
+                    k = k_end
+            for fut_rows in fut_sets:
+                first: int = fut_rows[0]
+                fut_vals: list[float] = [
+                    row_fut_diffs[r] for r in fut_rows if row_fut_diffs[r] is not None
+                ]
+                if not fut_vals and row_opt_fut_diffs[first] is not None:
+                    # 先物の付いていないOP単独の行: そのOPの先物の値動きで代用する。
+                    fut_vals = [row_opt_fut_diffs[first]]
+                if fut_vals:
+                    fut_total: float = sum(fut_vals)
+                    self.sim_table.setItem(
+                        first, 11, _colored_item(f"{fut_total:+.0f}", fut_total)
+                    )
 
             # 合計損益: sum of the set's P&L
             set_total: float = sum(row_pnls[r] for r in set_rows)
-            self.sim_table.setItem(
-                leader, 12, _colored_item(f"{set_total:.1f}", set_total)
-            )
+            total_item = _colored_item(f"{set_total:.1f}", set_total)
+            if batch:
+                total_item.setToolTip(f"取込グループ{batch}（{len(set_rows)}行）の合計損益")
+            self.sim_table.setItem(leader, 12, total_item)
 
         self.sim_table.blockSignals(False)
 
