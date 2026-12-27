@@ -8721,6 +8721,27 @@ class SimSetBorderDelegate(QtWidgets.QStyledItemDelegate):
         painter.restore()
 
 
+class SigmaGapLocator(matplotlib.ticker.AutoLocator):
+    """ふつうの目盛りから、σの段の数値と重なるものを抜く（IV推移のY軸用）。
+
+    重なりはピクセルで決まるので、窓の大きさが変わっても描くたびに測り直す。
+    """
+
+    MIN_GAP_PT: float = 10.0        # 8pt の数字が上下に重ならない間隔
+
+    def __init__(self, levels: list[float]) -> None:
+        super().__init__()
+        self.levels: list[float] = levels
+
+    def __call__(self) -> list[float]:
+        ticks = super().__call__()
+        axes = self.axis.axes
+        lo, hi = axes.get_ylim()
+        height_pt: float = axes.bbox.height * 72.0 / axes.figure.dpi
+        gap: float = self.MIN_GAP_PT * abs(hi - lo) / max(height_pt, 1.0)
+        return [v for v in ticks if all(abs(v - y) >= gap for y in self.levels)]
+
+
 class PayoffDiagramChart(QtWidgets.QWidget):
     """ペイオフ図 - Position payoff diagram with IV adjustment."""
 
@@ -9081,7 +9102,8 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self.iv_hist_vi_check.setChecked(True)
         self.iv_hist_vi_check.setToolTip(
             "日経VI（先物分足の n225_vi）を重ねます。\n"
-            "選んだ行のうち一番早い建時刻から始め、その時刻のVIを0（基準VI）にします。"
+            "選んだ行のうち一番早い建時刻から始め、その時刻のVIを0（基準VI）にします。\n"
+            "基準固定 ON なら、前日の引けの時点のVIを0にします。"
         )
         self.iv_hist_vi_check.toggled.connect(self._on_iv_hist_vi_toggled)
         # 日経VI の回帰トレンド（図の始まりから）と、天井・底の転換の予測方向
@@ -9162,6 +9184,21 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             "始まり・図の始まり・限月は Δ0.15P/0.08C と同じ（セッション数は共用）。"
         )
         self.iv_hist_ref01_check.toggled.connect(self._on_iv_hist_vi_toggled)
+        # 上の Δ の線と日経VI だけ、0 をエントリー判定の「基準固定」と同じ前日の引けにする。
+        # 選んだ建玉の線は建IVが0のまま。
+        self.iv_hist_ref_fixed_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox(
+            "基準固定"
+        )
+        self.iv_hist_ref_fixed_check.setChecked(True)
+        self.iv_hist_ref_fixed_check.setToolTip(
+            "Δ0.15P/0.08C・Δ0.1P/C の線と日経VI の0の取り方。\n"
+            "ON : 前日の引け（＝前日 17:00 のセッション開始時点）の、同じ\n"
+            "     行使価格のIV（日経VI はその時点のVI）を0にします\n"
+            "     （エントリー判定の前日比IV・基準固定と同じ）。\n"
+            "OFF: 線の始まりの値を0にします。\n"
+            "建玉の表で選んだ行の線は、どちらでも建IVが0のままです。"
+        )
+        self.iv_hist_ref_fixed_check.toggled.connect(self._on_iv_hist_vi_toggled)
         # エントリー判定の「セッション開始」と同じ選択肢・同じ見た目の一覧。
         self.iv_hist_ref_sessions_combo: QtWidgets.QComboBox = QtWidgets.QComboBox()
         self.iv_hist_ref_sessions_combo.setSizeAdjustPolicy(
@@ -9172,7 +9209,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self.iv_hist_ref_sessions_combo.view().setMinimumWidth(65)
         for count in EntrySignalChart.SESSION_COUNTS:
             self.iv_hist_ref_sessions_combo.addItem(str(count), count)
-        self.iv_hist_ref_sessions_combo.setCurrentText("2")
+        self.iv_hist_ref_sessions_combo.setCurrentText("3")
         self.iv_hist_ref_sessions_combo.setToolTip(
             "Δ0.15P/0.08C・Δ0.1P/C の線を何セッション前の始まりから引くか。\n"
             "1 は今（または直近）のセッションの始まりから。"
@@ -9191,6 +9228,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         iv_hist_top.addWidget(self.iv_hist_label, stretch=1)
         iv_hist_top.addWidget(self.iv_hist_ref_check)
         iv_hist_top.addWidget(self.iv_hist_ref01_check)
+        iv_hist_top.addWidget(self.iv_hist_ref_fixed_check)
         iv_hist_top.addWidget(QtWidgets.QLabel("セッション数"))
         iv_hist_top.addWidget(self.iv_hist_ref_sessions_combo)
         iv_hist_top.addWidget(self.iv_hist_up_check)
@@ -9425,6 +9463,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             "iv_hist_up_n": self.iv_hist_up_spin.value(),
             "iv_hist_show_ref": self.iv_hist_ref_check.isChecked(),
             "iv_hist_show_ref01": self.iv_hist_ref01_check.isChecked(),
+            "iv_hist_ref_fixed": self.iv_hist_ref_fixed_check.isChecked(),
             "iv_hist_ref_sessions": self.iv_hist_ref_sessions_combo.currentData(),
             "window_width": self.width(),
             "window_height": self.height(),
@@ -9452,10 +9491,13 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self.show_expiry_check.setChecked(data.get("show_expiry", True))
         # 既定値を変えたあとの最初の起動だけ、変えた項目の保存値を捨てて新しい
         # 既定値にする（保存し直したあとは、選んだ値がそのまま残る）。
-        if data.get("iv_hist_defaults_ver", 1) < self.IV_HIST_DEFAULTS_VER:
+        defaults_ver: int = data.get("iv_hist_defaults_ver", 1)
+        if defaults_ver < 2:
+            data.pop("iv_hist_vi_trend_width", None)
+        if defaults_ver < 3:
             for key in (
                 "iv_hist_show_ref", "iv_hist_show_ref01",
-                "iv_hist_ref_sessions", "iv_hist_vi_trend_width",
+                "iv_hist_ref_fixed", "iv_hist_ref_sessions",
             ):
                 data.pop(key, None)
         self.iv_hist_vi_check.blockSignals(True)
@@ -9485,8 +9527,11 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self.iv_hist_ref01_check.blockSignals(True)
         self.iv_hist_ref01_check.setChecked(data.get("iv_hist_show_ref01", False))
         self.iv_hist_ref01_check.blockSignals(False)
+        self.iv_hist_ref_fixed_check.blockSignals(True)
+        self.iv_hist_ref_fixed_check.setChecked(data.get("iv_hist_ref_fixed", True))
+        self.iv_hist_ref_fixed_check.blockSignals(False)
         # 以前の入力欄では一覧に無い数も選べた。近い方に寄せる。
-        ref_sessions: int = int(data.get("iv_hist_ref_sessions", 2))
+        ref_sessions: int = int(data.get("iv_hist_ref_sessions", 3))
         ref_sessions = min(
             EntrySignalChart.SESSION_COUNTS, key=lambda c: abs(c - ref_sessions)
         )
@@ -10882,7 +10927,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
     # DBの15分足を読み直す間隔（秒）。その間はライブIVだけで最後の点を動かす。
     IV_HIST_DB_INTERVAL: float = 30.0
     # 既定値の版。既定値を変えて、保存済みの設定にも一度だけ効かせたいとき上げる。
-    IV_HIST_DEFAULTS_VER: int = 2
+    IV_HIST_DEFAULTS_VER: int = 3
     # マウスが止まってから、カーソルの縦線とその時刻の値を残しておく時間（ミリ秒）
     IV_HIST_CURSOR_HOLD_MS: int = 10_000
     # 何本選んでも見分けられるよう、コールは赤系・プットは青系で順に色を変える
@@ -11173,10 +11218,11 @@ class PayoffDiagramChart(QtWidgets.QWidget):
 
     def _build_iv_hist_ref_series(
         self, chain_symbol: str, start: datetime, live_ok: bool,
-        d015: bool = True, d01: bool = False,
+        d015: bool = True, d01: bool = False, fixed: bool = False,
     ) -> list[dict]:
         """今の Δ0.15 プット・Δ0.08 コール（d015）と Δ0.1 プット・Δ0.1 コール
-        （d01）を start から。基準は start 後の最初の足のIV（建IV が無い扱い）。"""
+        （d01）を start から。基準は start 後の最初の足のIV（建IV が無い扱い）。
+        fixed なら前日の引けのIVを基準にする（_rebase_iv_hist_ref）。"""
         portfolio: PortfolioData = self.option_engine.get_portfolio(self.portfolio_name)
         chain: ChainData | None = portfolio.chains.get(chain_symbol)
         if chain is None:
@@ -11210,8 +11256,44 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             if s:
                 s["label"] = f"{name}{s['label']}"
                 s["is_ref"] = True
+                if fixed:
+                    self._rebase_iv_hist_ref(s, chain_symbol, cp, strike)
                 result.append(s)
         return result
+
+    def _rebase_iv_hist_ref(
+        self, s: dict, chain_symbol: str, cp: str, strike: int
+    ) -> None:
+        """Δ の線の0を、エントリー判定の基準固定と同じ「直近の引け」にする。
+
+        基準IVは日足スナップショット（15:45 の引け）の同じ行使価格のIV。次の
+        セッションが始まる 17:00 に0の点を置く。その行使価格の記録が無ければ
+        基準を作らず、no_base を付けて点を空にする（別の基準の線を混ぜない）。
+        """
+        now: datetime = self._iv_hist_now()
+        prev_day = self.option_engine.prev_day_option
+        ref_dt: datetime | None = prev_day.get_prev_day_datetime(now)
+        put_iv, call_iv, _atm = self.option_engine.get_prev_day_option_iv(
+            chain_symbol.split(".")[0], OptionPrevIvType.SAME_STRIKE,
+            strike if cp == "P" else 0, strike if cp == "C" else 0, 0, now,
+        )
+        base: float = ((put_iv if cp == "P" else call_iv) or 0.0) * 100
+        if ref_dt is None or not base:
+            s["no_base"] = True
+            s["points"] = []
+            return
+        # 先頭は「始まりのIV＝0」の仮の点なので外す
+        points: list = [(dt, iv - base, iv) for dt, _d, iv in s["points"][1:]]
+        base_start: datetime = ref_dt.replace(
+            hour=17, minute=0, second=0, microsecond=0
+        )
+        if s["start"] <= base_start < now:
+            points = [p for p in points if p[0] != base_start]
+            points.append((base_start, 0.0, base))
+            points.sort(key=lambda p: p[0])
+        s["base"] = base
+        s["base_dt"] = ref_dt
+        s["points"] = points
 
     def _build_iv_hist_futures(
         self, series: list[dict], live_ok: bool, start: datetime | None = None
@@ -11310,16 +11392,29 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         return result
 
     def _build_iv_hist_vi_series(
-        self, series: list[dict], live_ok: bool, start: datetime | None = None
+        self, series: list[dict], live_ok: bool, start: datetime | None = None,
+        fixed: bool = False,
     ) -> dict | None:
         """日経VIの系列。始まりは選んだ行のうち一番早い建時刻で、その時刻の
         VI（それ以前で最後の分足の値）を基準VI＝0 にする。点はオプションと
         同じく15分ごと（足の終わりの時刻に、その15分で最後のVI）。
-        start を渡せばそこから（Δ0.15P/0.08C ON のときの図の始まり）。"""
+        start を渡せばそこから（Δ0.15P/0.08C ON のときの図の始まり）。
+        fixed なら、エントリー判定の基準固定と同じく直近の引けの時点のVIを
+        0 にする。その時点のVIが無ければ None。"""
         first: dict = min(series, key=lambda s: s["start"])
         start = start or first["start"]
         symbol: str = first["chain_symbol"].split(".")[0]      # 先物 "nk-2702"
-        cache: dict = self._load_iv_hist_vi(symbol, start)
+        ref_dt: datetime | None = None
+        if fixed:
+            ref_dt = self.option_engine.prev_day_option.get_prev_day_datetime(
+                self._iv_hist_now()
+            )
+            if ref_dt is None:
+                return None
+        # 基準の引けが始まりより前のこともある（週明けなど）ので、そこから読む
+        cache: dict = self._load_iv_hist_vi(
+            symbol, min(start, ref_dt) if ref_dt else start
+        )
         values: dict[datetime, float] = cache["ivs"]
         times: list[datetime] = sorted(values)
         if not times:
@@ -11327,7 +11422,13 @@ class PayoffDiagramChart(QtWidgets.QWidget):
 
         # 基準VI: 建時刻以前で最後の値（無ければ建時刻後の最初の値）
         j: int = bisect.bisect_right(times, start) - 1
-        base: float = values[times[j]] if j >= 0 else values[times[0]]
+        start_vi: float = values[times[j]] if j >= 0 else values[times[0]]
+        base: float = start_vi
+        if ref_dt is not None:
+            k: int = bisect.bisect_right(times, ref_dt) - 1
+            if k < 0:
+                return None
+            base = values[times[k]]
 
         live_vi: float = 0.0
         if live_ok:
@@ -11355,15 +11456,28 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         if live_vi:
             raw.append((now, live_vi))
 
+        points: list = [(start, start_vi - base, start_vi)]
+        points += [(dt, v - base, v) for dt, v in raw]
+        if ref_dt is not None:
+            # 引けの次のセッションが始まる 17:00 に0の点を置く（Δ の線と同じ）
+            base_start: datetime = ref_dt.replace(
+                hour=17, minute=0, second=0, microsecond=0
+            )
+            if start <= base_start < now:
+                points = [p for p in points if p[0] != base_start]
+                points.append((base_start, 0.0, base))
+                points.sort(key=lambda p: p[0])
+
         return {
             "label": "日経VI",
             "is_vi": True,
             "is_call": False,
             "color": self.IV_HIST_VI_COLOR,
             "base": base,
+            "base_dt": ref_dt,
             "start": start,
             "chain_symbol": first["chain_symbol"],
-            "points": [(start, 0.0, base)] + [(dt, v - base, v) for dt, v in raw],
+            "points": points,
         }
 
     def _update_iv_history_chart(self) -> None:
@@ -11382,6 +11496,10 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         ref015_on: bool = self.iv_hist_ref_check.isChecked()
         ref01_on: bool = self.iv_hist_ref01_check.isChecked()
         ref_on: bool = ref015_on or ref01_on
+        fixed_on: bool = self.iv_hist_ref_fixed_check.isChecked()
+        ref_fixed: bool = ref_on and fixed_on
+        vi_fixed: bool = fixed_on and self.iv_hist_vi_check.isChecked()
+        no_base: list[str] = []         # 前日の引けの値が無くて出せない線
         ref_n: int = self.iv_hist_ref_sessions_combo.currentData()
         if ref_on:
             ref_chain: str = (
@@ -11398,9 +11516,11 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                     if points:
                         s["points"] = points
                         trimmed.append(s)
-                series = trimmed + self._build_iv_hist_ref_series(
-                    ref_chain, chart_start, live_ok, ref015_on, ref01_on
+                refs: list[dict] = self._build_iv_hist_ref_series(
+                    ref_chain, chart_start, live_ok, ref015_on, ref01_on, ref_fixed
                 )
+                no_base = [s["label"] for s in refs if s.get("no_base")]
+                series = trimmed + [s for s in refs if s["points"]]
         # 先物の15分足（VIを足す前の、オプションの系列で一番早い建時刻から）
         candles: dict = (
             self._build_iv_hist_futures(series, live_ok, chart_start) if series else {}
@@ -11411,17 +11531,19 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         )
         if series and self.iv_hist_vi_check.isChecked():
             vi_series: dict | None = self._build_iv_hist_vi_series(
-                series, live_ok, chart_start
+                series, live_ok, chart_start, vi_fixed
             )
             if vi_series:
                 series.append(vi_series)
+            elif vi_fixed:
+                no_base.append("日経VI")
         signature: tuple = tuple(
             (s["label"], s["base"], tuple(s["points"])) for s in series
         ) + (
             (self.iv_hist_up_check.isChecked(), self.iv_hist_up_spin.value()),
             (self.iv_hist_vi_trend_check.isChecked(), self.iv_hist_vi_trend_spin.value()),
             self.iv_hist_iv_trend_check.isChecked(),
-            (ref015_on, ref01_on, ref_n, chart_start),
+            (ref015_on, ref01_on, ref_n, chart_start, ref_fixed, tuple(no_base)),
             tuple(sorted(candles.items())),
             tuple(sorted(fut_sigma.items())),
         )
@@ -11444,6 +11566,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             message: str = (
                 "建玉の表でオプションの行を選んでください（複数選択可）"
                 if not positions and not ref_on else
+                "前日の引けのIVがありません: " + "、".join(no_base) if no_base else
                 "IVのデータがありません（建時刻・DBの15分足を確認してください）"
             )
             ax.text(0.5, 0.5, message, ha="center", va="center",
@@ -11547,8 +11670,17 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 marker="x", markersize=6, markeredgewidth=1.6,
                 label=(
                     f"{s['label']}  {'基準VI' if s.get('is_vi') else '基準IV'} "
-                    f"{s['base']:.2f}%（{s['start'].strftime('%m/%d %H:%M')}）"
+                    f"{s['base']:.2f}%"
+                    + (
+                        f"（{s['base_dt'].strftime('%m/%d %H:%M')} 引け）"
+                        if s.get("base_dt") else
+                        f"（{s['start'].strftime('%m/%d %H:%M')}）"
+                    )
                 ),
+            ))
+        for label in no_base:
+            handles.append(Line2D(
+                [], [], linestyle="none", label=f"{label}  前日の引けの値なし",
             ))
 
         # ---- 先物σ（エントリー判定の前日比IVと同じ黄の線）
@@ -11713,6 +11845,18 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                     color="#dddddd", fontsize=8, va="center", ha="left", zorder=4,
                 )
                 all_values.append(y)
+            # σの段のIVポイントを右のY軸にも出す（例: +0.5σ の高さに +0.72）。
+            # 近すぎるふつうの目盛りは SigmaGapLocator が抜く。
+            sigma_levels: list[float] = [
+                n_sigma * sigma_1 for n_sigma in (-1.0, -0.5, 0.5, 1.0)
+            ]
+            ax.yaxis.set_major_locator(SigmaGapLocator(sigma_levels))
+            ax.yaxis.set_minor_locator(matplotlib.ticker.FixedLocator(sigma_levels))
+            ax.yaxis.set_minor_formatter(
+                matplotlib.ticker.FuncFormatter(lambda v, _pos: f"{v:+.2f}")
+            )
+            ax.tick_params(axis="y", which="minor", labelsize=8, length=5,
+                           color="#ffffff", labelcolor="#ffffff")
 
         # 0の線（＝建IV）: エントリー判定と同じ灰色の実線
         ax.axhline(0, color="#aaaaaa", linewidth=1.5, linestyle="-", zorder=2.8)
@@ -11762,7 +11906,15 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self._iv_hist_title = ax.set_title(self._pnl_title, fontsize=10, pad=4)
         # 軸の説明は図の外に余白を取るので、パネルの中に小さく置く
         ax.text(
-            0.995, 0.99, "建IV比IV（建時刻のIVを0）",
+            0.995, 0.99,
+            "建IV比IV（建時刻のIVを0）"
+            + (
+                "　" + "・".join(
+                    name for name, on in (("Δの線", ref_fixed), ("日経VI", vi_fixed))
+                    if on
+                ) + ": 前日比（前日の引けを0・基準固定）"
+                if ref_fixed or vi_fixed else ""
+            ),
             transform=ax.transAxes, ha="right", va="top",
             color="#aaaaaa", fontsize=8, zorder=4,
         )
