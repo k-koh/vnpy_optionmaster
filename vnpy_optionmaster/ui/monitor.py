@@ -25,6 +25,9 @@ COLOR_GREEKS = QtGui.QColor("cyan")
 # 線の色（プット青・コール黄）に合わせ、文字が読めるよう暗めにする。
 COLOR_DELTA_PUT_BG = QtGui.QColor(30, 60, 140)
 COLOR_DELTA_CALL_BG = QtGui.QColor(110, 90, 0)
+# 同じく Δ0.1 プット / Δ0.1 コール（株価チャートの線の色: プット水色・コール赤）
+COLOR_DELTA01_PUT_BG = QtGui.QColor(0, 95, 95)
+COLOR_DELTA01_CALL_BG = QtGui.QColor(130, 20, 30)
 
 
 class MonitorCell(QtWidgets.QTableWidgetItem):
@@ -152,8 +155,8 @@ class OptionMarketMonitor(MonitorTable):
         self.cells: dict[str, dict] = {}
         self.option_symbols: set[str] = set()
         self.underlying_option_map: dict[str, list] = defaultdict(list)
-        # chain_symbol → (Δ0.15 プットの vt_symbol, Δ0.08 コールの vt_symbol)
-        self.delta_highlights: dict[str, tuple[str, str]] = {}
+        # chain_symbol → {色を敷く銘柄の vt_symbol: (行の色, 代码の列の色)}
+        self.delta_highlights: dict[str, dict[str, tuple[QtGui.QColor, QtGui.QColor]]] = {}
 
         self.init_ui()
         self.register_event()
@@ -270,51 +273,60 @@ class OptionMarketMonitor(MonitorTable):
         self.update_delta_highlights()
 
     def update_delta_highlights(self) -> None:
-        """Δ0.15 プット / Δ0.08 コールの銘柄の行（その側の列）に色を敷く。
+        """Δ0.1 プット・コールと Δ0.15 プット / Δ0.08 コールの銘柄の行（その側の
+        列）に色を敷く。
 
         行使価格はチェーンが値動きに合わせて選び直す（ChainData の
-        delta002_p_strike / delta002_c_strike）ので、変わったときだけ塗り直す。
+        eris_p_strike / eris_c_strike / delta002_p_strike / delta002_c_strike）
+        ので、変わったときだけ塗り直す。同じ銘柄が両方に当たるときは、行は
+        Δ0.1 の色、代码の列だけ Δ0.15 / Δ0.08 の色にして両方分かるようにする。
         """
         portfolio: PortfolioData = self.option_engine.get_portfolio(self.portfolio_name)
         if not portfolio:
             return
 
         for chain_symbol, chain in portfolio.chains.items():
-            put_symbol: str = ""
-            call_symbol: str = ""
-            p_strike = getattr(chain, "delta002_p_strike", None)
-            c_strike = getattr(chain, "delta002_c_strike", None)
-            if p_strike:
-                for put in chain.puts.values():
-                    if put.strike_price == p_strike:
-                        put_symbol = put.vt_symbol
-                        break
-            if c_strike:
-                for call in chain.calls.values():
-                    if call.strike_price == c_strike:
-                        call_symbol = call.vt_symbol
+            new: dict[str, tuple[QtGui.QColor, QtGui.QColor]] = {}
+            # Δ0.1 を後に置き、重なったら行の色を Δ0.1 にする
+            for options, field, color in (
+                (chain.puts, "delta002_p_strike", COLOR_DELTA_PUT_BG),
+                (chain.calls, "delta002_c_strike", COLOR_DELTA_CALL_BG),
+                (chain.puts, "eris_p_strike", COLOR_DELTA01_PUT_BG),
+                (chain.calls, "eris_c_strike", COLOR_DELTA01_CALL_BG),
+            ):
+                strike = getattr(chain, field, None)
+                if not strike:
+                    continue
+                for option in options.values():
+                    if option.strike_price == strike:
+                        _row, symbol_color = new.get(option.vt_symbol, (color, color))
+                        new[option.vt_symbol] = (color, symbol_color)
                         break
 
-            old: tuple[str, str] = self.delta_highlights.get(chain_symbol, ("", ""))
-            new: tuple[str, str] = (put_symbol, call_symbol)
+            old = self.delta_highlights.get(chain_symbol, {})
             if old == new:
                 continue
 
             for vt_symbol in old:
-                if vt_symbol and vt_symbol not in new:
-                    self._set_row_background(vt_symbol, None)
-            self._set_row_background(put_symbol, COLOR_DELTA_PUT_BG)
-            self._set_row_background(call_symbol, COLOR_DELTA_CALL_BG)
+                if vt_symbol not in new:
+                    self._set_row_background(vt_symbol, None, None)
+            for vt_symbol, (row_color, symbol_color) in new.items():
+                self._set_row_background(vt_symbol, row_color, symbol_color)
             self.delta_highlights[chain_symbol] = new
 
-    def _set_row_background(self, vt_symbol: str, color: QtGui.QColor | None) -> None:
+    def _set_row_background(
+        self,
+        vt_symbol: str,
+        row_color: QtGui.QColor | None,
+        symbol_color: QtGui.QColor | None
+    ) -> None:
         """その銘柄の側の列だけ背景を塗る（None で元に戻す）。"""
-        option_cells: dict | None = self.cells.get(vt_symbol) if vt_symbol else None
+        option_cells: dict | None = self.cells.get(vt_symbol)
         if not option_cells:
             return
-        brush: QtGui.QBrush = QtGui.QBrush(color) if color else QtGui.QBrush()
-        for cell in option_cells.values():
-            cell.setBackground(brush)
+        for name, cell in option_cells.items():
+            color = symbol_color if name == "symbol" else row_color
+            cell.setBackground(QtGui.QBrush(color) if color else QtGui.QBrush())
 
     def register_event(self) -> None:
         """"""

@@ -16,7 +16,7 @@ from vnpy.trader.database import DB_TZ, get_database, BaseDatabase
 from vnpy.trader.object import BarData
 
 from vnpy.trader.utility import (
-    jpx_market_open, jpx_session_key, load_json, save_json,
+    bar_time_text, jpx_market_open, jpx_session_key, load_json, save_json,
 )
 
 from ..base import PortfolioData, OptionData, PreviousDayOptionData, ChainData, UnderlyingData
@@ -28,6 +28,7 @@ import numpy as np
 import matplotlib
 matplotlib.use('Qt5Agg')                    # noqa
 import matplotlib.pyplot as plt             # noqa
+from scipy.special import ndtr               # noqa
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas  # noqa
 from matplotlib.figure import Figure        # noqa
 from matplotlib.transforms import offset_copy  # noqa
@@ -5437,6 +5438,13 @@ class EntrySignalChart(QtWidgets.QWidget):
             "日経VIの前日比（VIポイント）。基準は ATM などと同じ前日の引け\n"
             "（基準固定なら直近の引け）の時点の日経VI。"
         )
+        # 1限月だけのVIの前日比。日経VI(30日)と並べて見る。
+        self.vi_m1_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("VI 1限月")
+        self.vi_m1_check.setToolTip(
+            "1限月のオプションだけで計算したVI（先物分足の n225_vi_m1）の前日比\n"
+            "（VIポイント）。基準の取り方は日経VI と同じ。\n"
+            "限月が替わる所では値が飛びます。"
+        )
 
         # 約定枚数パネル（買い手が攻めた枚数を上、売り手が攻めた枚数を下）
         self.volume_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("枚数")
@@ -5447,16 +5455,18 @@ class EntrySignalChart(QtWidgets.QWidget):
         )
         for box in (self.atm_check, self.put_check, self.call_check,
                     self.level_check, self.sigma_check, self.d002_put_check,
-                    self.d002_call_check, self.volume_check, self.vi_check):
+                    self.d002_call_check, self.volume_check, self.vi_check,
+                    self.vi_m1_check):
             # 既定は Δ0.1 PUT/CALL・σ・枚数（使っている設定に合わせた）。
             # 初期値は必ず connect の前に入れる（接続後に変えると、
             # まだ揃っていないウィジェットを使って再描画が走る）。
             box.setChecked(box in (
                 self.put_check, self.call_check, self.volume_check,
-                self.sigma_check, self.vi_check,
+                self.sigma_check, self.vi_check, self.vi_m1_check,
             ))
             if box not in (self.sigma_check, self.d002_put_check,
-                           self.d002_call_check, self.vi_check):
+                           self.d002_call_check, self.vi_check,
+                           self.vi_m1_check):
                 box.setToolTip("この系列の表示/非表示")
             box.toggled.connect(self._redraw_only)
 
@@ -5561,6 +5571,7 @@ class EntrySignalChart(QtWidgets.QWidget):
         hbox.addWidget(self.level_check)
         hbox.addWidget(self.sigma_check)
         hbox.addWidget(self.vi_check)
+        hbox.addWidget(self.vi_m1_check)
         hbox.addWidget(self.d002_put_check)
         hbox.addWidget(self.d002_call_check)
         hbox.addWidget(self.volume_check)
@@ -5618,6 +5629,7 @@ class EntrySignalChart(QtWidgets.QWidget):
             "show_level": self.level_check.isChecked(),
             "show_sigma": self.sigma_check.isChecked(),
             "show_vi": self.vi_check.isChecked(),
+            "show_vi_m1": self.vi_m1_check.isChecked(),
             "show_d002_put": self.d002_put_check.isChecked(),
             "show_d002_call": self.d002_call_check.isChecked(),
             "show_volume": self.volume_check.isChecked(),
@@ -5660,6 +5672,7 @@ class EntrySignalChart(QtWidgets.QWidget):
         self.level_check.setChecked(data.get("show_level", False))
         self.sigma_check.setChecked(data.get("show_sigma", True))
         self.vi_check.setChecked(data.get("show_vi", True))
+        self.vi_m1_check.setChecked(data.get("show_vi_m1", True))
         self.d002_put_check.setChecked(data.get("show_d002_put", False))
         self.d002_call_check.setChecked(data.get("show_d002_call", False))
         self.volume_check.setChecked(data.get("show_volume", True))
@@ -5958,7 +5971,7 @@ class EntrySignalChart(QtWidgets.QWidget):
                     "open": bar.open_price, "high": bar.high_price,
                     "low": bar.low_price, "close": bar.close_price,
                     "atm": 0.0, "put": 0.0, "call": 0.0, "lvl": 0.0,
-                    "vi": 0.0,
+                    "vi": 0.0, "vi_m1": 0.0,
                     "p2": 0.0, "c2": 0.0, "p2s": 0, "c2s": 0,
                     "pc": bar.pre_close, "ps": 0, "cs": 0,
                     **{key: None for key, _field in _VOLUME_FIELDS},
@@ -5980,6 +5993,8 @@ class EntrySignalChart(QtWidgets.QWidget):
                 b["lvl"] = bar.atm_level_iv * 100
             if getattr(bar, "n225_vi", 0):
                 b["vi"] = bar.n225_vi           # 既に % 単位
+            if getattr(bar, "n225_vi_m1", 0):
+                b["vi_m1"] = bar.n225_vi_m1
             if bar.eris_p_iv:
                 b["put"] = bar.eris_p_iv * 100
             if bar.eris_c_iv:
@@ -6096,14 +6111,16 @@ class EntrySignalChart(QtWidgets.QWidget):
             else:
                 r["v_" + key] = current - before
 
-    def _vi_at(self, ref_dt: datetime) -> float | None:
-        """ref_dt 時点（以前で最後）の日経VI。先物の分足に記録した n225_vi
-        から読む。基準の時刻は日に1つなので、読んだ値は覚えておく。"""
+    def _vi_at(self, ref_dt: datetime) -> tuple[float | None, float | None]:
+        """ref_dt 時点（以前で最後）の（日経VI, VI 1限月）。先物の分足に記録した
+        n225_vi / n225_vi_m1 から読む。基準の時刻は日に1つなので、読んだ値は
+        覚えておく。"""
         cache: dict = self.__dict__.setdefault("_vi_ref_cache", {})
         if ref_dt in cache:
             return cache[ref_dt]
         month: str = self.month_combo.currentText()
-        value: float | None = None
+        vi: float | None = None
+        vi_m1: float | None = None
         if month:
             bars: list[BarData] = get_database().load_bar_data(
                 symbol=f"nk-{month}", exchange=Exchange.JPX,
@@ -6111,11 +6128,16 @@ class EntrySignalChart(QtWidgets.QWidget):
                 start=ref_dt - timedelta(days=4), end=ref_dt,
             )
             for bar in reversed(bars):
-                if bar.datetime <= ref_dt and getattr(bar, "n225_vi", 0):
-                    value = bar.n225_vi
+                if bar.datetime > ref_dt:
+                    continue
+                if vi is None:
+                    vi = getattr(bar, "n225_vi", 0) or None
+                if vi_m1 is None:
+                    vi_m1 = getattr(bar, "n225_vi_m1", 0) or None
+                if vi is not None and vi_m1 is not None:
                     break
-        cache[ref_dt] = value
-        return value
+        cache[ref_dt] = (vi, vi_m1)
+        return vi, vi_m1
 
     def apply_prev_day_diff(self, r: dict) -> None:
         """Attach 前日比 for ATM / Δ0.1 Put / Δ0.1 Call to one bucket.
@@ -6142,7 +6164,7 @@ class EntrySignalChart(QtWidgets.QWidget):
         month: str = self.month_combo.currentText()
         r["d_atm"] = r["d_put"] = r["d_call"] = r["d_level"] = None
         r["d_p2"] = r["d_c2"] = None
-        r["d_vi"] = None
+        r["d_vi"] = r["d_vi_m1"] = None
         if not month:
             return
 
@@ -6174,10 +6196,13 @@ class EntrySignalChart(QtWidgets.QWidget):
             if prev_day_option is not None else None
         )
 
-        # 日経VI: その基準（前日の引けの日足スナップショット）時点の VI との差
-        ref_vi: float | None = self._vi_at(r["ref"]) if r.get("ref") else None
+        # 日経VI・VI 1限月: その基準（前日の引けの日足スナップショット）時点の
+        # 値との差
+        ref_vi, ref_vi_m1 = self._vi_at(r["ref"]) if r.get("ref") else (None, None)
         if r.get("vi") and ref_vi:
             r["d_vi"] = r["vi"] - ref_vi
+        if r.get("vi_m1") and ref_vi_m1:
+            r["d_vi_m1"] = r["vi_m1"] - ref_vi_m1
 
         if r["atm"] and a_prev:
             r["d_atm"] = r["atm"] - a_prev * 100
@@ -6511,8 +6536,10 @@ class EntrySignalChart(QtWidgets.QWidget):
             v = r.get(key)
             return "  ---" if v is None else f"{v:+5.2f}"
 
+        # 時刻は足の「始まり–終わり」（IV推移のカーソルと同じ）
+        time_text: str = bar_time_text(r["dt"], self._interval_minutes())
         parts: list[str] = [
-            r["dt"].strftime("%m/%d %H:%M"),
+            time_text,
             f"先物 {r['close']:,.0f} (O {r['open']:,.0f} H {r['high']:,.0f} L {r['low']:,.0f})",
         ]
         diff_label: str = (
@@ -6591,7 +6618,7 @@ class EntrySignalChart(QtWidgets.QWidget):
 
         if self._cursor_box is not None:
             lines: list[str] = [
-                r["dt"].strftime("%m/%d %H:%M"),
+                time_text,
                 f"先物 {r['close']:,.0f}",
                 f"  H {r['high']:,.0f}  L {r['low']:,.0f}",
             ]
@@ -6797,7 +6824,7 @@ class EntrySignalChart(QtWidgets.QWidget):
                 dt=floor, open=price, high=price, low=price, close=price,
                 atm=last["atm"], put=last["put"], call=last["call"],
                 lvl=last.get("lvl", 0.0), pc=last.get("pc", 0.0),
-                vi=last.get("vi", 0.0),
+                vi=last.get("vi", 0.0), vi_m1=last.get("vi_m1", 0.0),
                 ps=last["ps"], cs=last["cs"],
                 p2=last.get("p2", 0.0), c2=last.get("c2", 0.0),
                 p2s=last.get("p2s", 0), c2s=last.get("c2s", 0),
@@ -6822,6 +6849,10 @@ class EntrySignalChart(QtWidgets.QWidget):
                 underlying.tick, "n225_vi", 0
             ):
                 last["vi"] = underlying.tick.n225_vi
+            if underlying is not None and underlying.tick and getattr(
+                underlying.tick, "n225_vi_m1", 0
+            ):
+                last["vi_m1"] = underlying.tick.n225_vi_m1
             # 約定枚数はチェーン側が系列ごとに積んでいる累計値
             for key, field in _VOLUME_FIELDS:
                 value = getattr(chain, field, None)
@@ -7236,6 +7267,8 @@ class EntrySignalChart(QtWidgets.QWidget):
                 # 高さは d_sigma_y（IVのσ帯の物差し）、数字は d_sigma（σ）
                 ("d_sigma_y", "#ffff00", "先物σ", self.sigma_check.isChecked()),
                 ("d_vi", "#ff40ff", "日経VI", self.vi_check.isChecked()),
+                ("d_vi_m1", IVTimeSeriesChart.VI_M1_COLOR, "VI 1限月",
+                 self.vi_m1_check.isChecked()),
             )
             if shown
         ]
@@ -7508,6 +7541,7 @@ class EntrySignalChart(QtWidgets.QWidget):
         iv_tags: dict = {
             "d_atm": "A", "d_put": "P", "d_call": "C", "d_level": "面",
             "d_p2": "P15", "d_c2": "C08", "d_vi": "VI",
+            "d_vi_m1": "VI1",
             # ピン留め線は「固」を付けて区別する
             "d_pin_atm": "A固", "d_pin_put": "P固", "d_pin_call": "C固",
             "d_pin_p2": "P15固", "d_pin_c2": "C08固",
@@ -9231,6 +9265,19 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             "始まりと0の取り方は日経VI と同じ。限月が替わる所では値が飛びます。"
         )
         self.iv_hist_vi_m1_check.toggled.connect(self._on_iv_hist_vi_toggled)
+        # VI 1限月から先物の移動分を除いたもの。先物が動くとIVカーブ上の測る
+        # 位置がずれてVIが動くので、行使価格ごとのIVの変化だけを見る。
+        self.iv_hist_vi_m1_fix_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox(
+            "VI1限月固定"
+        )
+        self.iv_hist_vi_m1_fix_check.setChecked(True)
+        self.iv_hist_vi_m1_fix_check.setToolTip(self._iv_hist_vi_fix_tip(m1=True))
+        self.iv_hist_vi_m1_fix_check.toggled.connect(self._on_iv_hist_vi_toggled)
+        # 日経VI から先物の移動分を除いたもの（1限月・2限月のIVから計算）
+        self.iv_hist_vi_fix_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("日経VI固定")
+        self.iv_hist_vi_fix_check.setChecked(True)
+        self.iv_hist_vi_fix_check.setToolTip(self._iv_hist_vi_fix_tip(m1=False))
+        self.iv_hist_vi_fix_check.toggled.connect(self._on_iv_hist_vi_toggled)
         # 日経VI の回帰トレンド（図の始まりから）と、天井・底の転換の予測方向
         self.iv_hist_vi_trend_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("VI回帰")
         self.iv_hist_vi_trend_check.setChecked(True)
@@ -9280,7 +9327,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self.iv_hist_up_check.toggled.connect(self._on_iv_hist_vi_toggled)
         self.iv_hist_up_spin: QtWidgets.QSpinBox = QtWidgets.QSpinBox()
         self.iv_hist_up_spin.setRange(1, 16)
-        self.iv_hist_up_spin.setValue(2)
+        self.iv_hist_up_spin.setValue(3)
         self.iv_hist_up_spin.setPrefix("N=")
         self.iv_hist_up_spin.setToolTip(
             "上向きの判定: 何点（15分足）前と比べるか。\n"
@@ -9359,7 +9406,9 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         iv_hist_top.addWidget(self.iv_hist_up_check)
         iv_hist_top.addWidget(self.iv_hist_up_spin)
         iv_hist_top.addWidget(self.iv_hist_vi_check)
+        iv_hist_top.addWidget(self.iv_hist_vi_fix_check)
         iv_hist_top.addWidget(self.iv_hist_vi_m1_check)
+        iv_hist_top.addWidget(self.iv_hist_vi_m1_fix_check)
         iv_hist_top.addWidget(self.iv_hist_vi_trend_check)
         iv_hist_top.addWidget(self.iv_hist_vi_trend_spin)
         iv_hist_top.addWidget(self.iv_hist_iv_trend_check)
@@ -9582,6 +9631,8 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             "iv_hist_defaults_ver": self.IV_HIST_DEFAULTS_VER,
             "iv_hist_show_vi": self.iv_hist_vi_check.isChecked(),
             "iv_hist_show_vi_m1": self.iv_hist_vi_m1_check.isChecked(),
+            "iv_hist_show_vi_m1_fix": self.iv_hist_vi_m1_fix_check.isChecked(),
+            "iv_hist_show_vi_fix": self.iv_hist_vi_fix_check.isChecked(),
             "iv_hist_show_vi_trend": self.iv_hist_vi_trend_check.isChecked(),
             "iv_hist_vi_trend_width": self.iv_hist_vi_trend_spin.value(),
             "iv_hist_show_iv_trend": self.iv_hist_iv_trend_check.isChecked(),
@@ -9627,12 +9678,20 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 "iv_hist_ref_fixed", "iv_hist_ref_sessions",
             ):
                 data.pop(key, None)
+        if defaults_ver < 4:
+            data.pop("iv_hist_up_n", None)
         self.iv_hist_vi_check.blockSignals(True)
         self.iv_hist_vi_check.setChecked(data.get("iv_hist_show_vi", True))
         self.iv_hist_vi_check.blockSignals(False)
         self.iv_hist_vi_m1_check.blockSignals(True)
         self.iv_hist_vi_m1_check.setChecked(data.get("iv_hist_show_vi_m1", True))
         self.iv_hist_vi_m1_check.blockSignals(False)
+        self.iv_hist_vi_m1_fix_check.blockSignals(True)
+        self.iv_hist_vi_m1_fix_check.setChecked(data.get("iv_hist_show_vi_m1_fix", True))
+        self.iv_hist_vi_m1_fix_check.blockSignals(False)
+        self.iv_hist_vi_fix_check.blockSignals(True)
+        self.iv_hist_vi_fix_check.setChecked(data.get("iv_hist_show_vi_fix", True))
+        self.iv_hist_vi_fix_check.blockSignals(False)
         self.iv_hist_vi_trend_check.blockSignals(True)
         self.iv_hist_vi_trend_check.setChecked(data.get("iv_hist_show_vi_trend", True))
         self.iv_hist_vi_trend_check.blockSignals(False)
@@ -9649,7 +9708,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self.iv_hist_up_check.setChecked(data.get("iv_hist_show_up", True))
         self.iv_hist_up_check.blockSignals(False)
         self.iv_hist_up_spin.blockSignals(True)
-        self.iv_hist_up_spin.setValue(int(data.get("iv_hist_up_n", 2)))
+        self.iv_hist_up_spin.setValue(int(data.get("iv_hist_up_n", 3)))
         self.iv_hist_up_spin.blockSignals(False)
         self.iv_hist_ref_check.blockSignals(True)
         self.iv_hist_ref_check.setChecked(data.get("iv_hist_show_ref", True))
@@ -11057,7 +11116,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
     # DBの15分足を読み直す間隔（秒）。その間はライブIVだけで最後の点を動かす。
     IV_HIST_DB_INTERVAL: float = 30.0
     # 既定値の版。既定値を変えて、保存済みの設定にも一度だけ効かせたいとき上げる。
-    IV_HIST_DEFAULTS_VER: int = 3
+    IV_HIST_DEFAULTS_VER: int = 4
     # マウスが止まってから、カーソルの縦線とその時刻の値を残しておく時間（ミリ秒）
     IV_HIST_CURSOR_HOLD_MS: int = 10_000
     # 何本選んでも見分けられるよう、コールは赤系・プットは青系で順に色を変える
@@ -11066,8 +11125,80 @@ class PayoffDiagramChart(QtWidgets.QWidget):
     # 1限月だけのVI。日経VI の仲間と分かるよう、同じ色の薄いもの
     IV_HIST_VI_M1_COLOR: str = "#ffb0ff"
     IV_HIST_VI_M1_LABEL: str = "VI 1限月"
+    # 先物の移動分を除いた VI 1限月。VI 1限月 と見比べるので、はっきり違う黄緑
+    IV_HIST_VI_M1_FIX_COLOR: str = "#a0ff40"
+    IV_HIST_VI_M1_FIX_LABEL: str = "VI 1限月（行使価格固定）"
+    # 先物の移動分を除いた日経VI。マゼンタの2本と同じく、日経VI のほうを濃くする
+    IV_HIST_VI_FIX_COLOR: str = "#20c020"
+    IV_HIST_VI_FIX_LABEL: str = "日経VI（行使価格固定）"
     IV_HIST_CALL_COLORS: tuple = ("#ff4040", "#ffa500", "#ff9090", "#ffff00")
     IV_HIST_PUT_COLORS: tuple = ("#4bffff", "#9b7bff", "#00ff80", "#6f9bff")
+
+    @staticmethod
+    def _iv_hist_vi_fix_tip(m1: bool) -> str:
+        """「VI1限月固定」「日経VI固定」の説明。表を出すのでHTML
+        （white-space:nowrap で勝手な折り返しを防ぐ）。"""
+        name: str = "VI 1限月" if m1 else "日経VI"
+        color: str = "黄緑" if m1 else "緑"
+        months: str = "1限月" if m1 else "1限月と2限月"
+        rows: list[tuple[str, str, str]] = [
+            ("下がる", "横ばい", "先物が上がっただけ。IVは売られていない"),
+            ("下がる", "下がる", "IVが本当に下がっている"),
+            ("上がる", "横ばい", "先物が下がっただけ。IVは買われていない"),
+            ("上がる", "上がる", "IVが本当に上がっている（警戒や買い需要）"),
+            ("横ばい", "上がる", "先物の上昇に隠れて、IVが上がっている"),
+            ("横ばい", "下がる", "先物の下落に隠れて、IVが下がっている"),
+        ]
+        # 日経VI固定だけ: 見る順番と、黄緑（1限月）との組み合わせ
+        order: str = ""
+        if not m1:
+            month_rows: list[tuple[str, str, str]] = [
+                ("上がる", "上がる", "市場全体でIVが上がっている"),
+                ("上がる", "横ばい", "1限月だけの動き。目先の警戒や、短期の需給の可能性"),
+                ("下がる", "下がる", "市場全体でIVが下がっている"),
+                ("下がる", "横ばい", "1限月だけの動き。目先の警戒が薄れた可能性"),
+                ("横ばい", "動く", "2限月が中心の動き。1限月の建玉への影響は小さい"),
+            ]
+            order = (
+                "<b>見る順番（1限月の建玉）</b><br>"
+                "① 黄緑（VI1限月固定）の向き … 1限月のIVが本当に動いたか<br>"
+                "② VI 1限月 と黄緑の差 … 先物のせいで動いた分はどれだけか<br>"
+                "③ 自分のP・Cの線 … 自分の行使価格ではどうか<br>"
+                "④ 緑（日経VI固定）の向き … 1限月だけか、2限月にも広がっているか<br>"
+                "2限月の建玉なら、①を緑、②を日経VI と緑の差に置き換えます。<br><br>"
+                "<b>④ 黄緑と緑の組み合わせ</b>（大きさではなく向きを比べる）"
+                "<table border='1' cellspacing='0' cellpadding='4'>"
+                "<tr><th>黄緑（1限月）</th><th>緑（日経VI）</th><th>読み方</th></tr>"
+                + "".join(
+                    f"<tr><td>{front}</td><td>{vi}</td><td>{meaning}</td></tr>"
+                    for front, vi, meaning in month_rows
+                )
+                + "</table><br>"
+            )
+        return (
+            "<div style='white-space:nowrap'>"
+            f"<b>{name}（行使価格固定）</b>: 先物の移動分を除いた {name}（{color}の線）。<br>"
+            "先物が動くと、行使価格ごとのIVが同じでもVIは動きます。そのぶんを<br>"
+            f"{months}の全行使価格のIV（15分足）から計算して、{name} から引きます。<br>"
+            + (
+                "" if m1 else
+                "1限月と2限月は、日経VI と同じく30日に補間して合わせます。<br>"
+                "1限月の残存が短いほど、ほぼ2限月のIVの動きになります。<br>"
+            )
+            + f"{name} との差は、線を0にそろえた基準の時点から、先物が動いたせいで<br>"
+            "VIが動いた分です（単位はVIのポイント）。<br><br>"
+            "<b>2本の組み合わせ</b>"
+            "<table border='1' cellspacing='0' cellpadding='4'>"
+            f"<tr><th>{name}</th><th>{color}（固定）</th><th>意味</th></tr>"
+            + "".join(
+                f"<tr><td>{vi}</td><td>{fix}</td><td>{meaning}</td></tr>"
+                for vi, fix, meaning in rows
+            )
+            + "</table><br>"
+            + order
+            + "全上向きの判定には入れません。"
+            "</div>"
+        )
 
     def _iv_hist_margins(self) -> dict:
         """図の余白をピクセルで決める（割合だと窓を広げるほど余白も太る）。
@@ -11618,6 +11749,211 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             "points": points,
         }
 
+    @staticmethod
+    def _smile_vi(
+        strikes: np.ndarray, ivs: np.ndarray, forwards: np.ndarray, years: np.ndarray
+    ) -> np.ndarray:
+        """行使価格ごとのIVと先物価格から、1限月ぶんのVI(%)を計算する。
+
+        ivs は 時刻×行使価格（小数）、forwards・years は各時刻の先物価格と
+        残存（年）。式は日経VIと同じ、OTMのオプション価格を 1/K² で重み付け
+        した分散の合計。
+        """
+        # 行使価格の刻み（1000円）のままだと先物が動いたときに誤差が出るので、
+        # IVを間の行使価格へ直線で補って細かくする
+        grid = np.arange(strikes[0], strikes[-1] + 1, 125.0)
+        ivs = np.array([np.interp(grid, strikes, row) for row in ivs])
+        forward = forwards[:, None]
+        k0 = grid[np.searchsorted(grid, forwards, side="right") - 1][:, None]
+        vol = ivs * np.sqrt(years)[:, None]
+        d1 = np.log(forward / grid) / vol + vol / 2
+        call = forward * ndtr(d1) - grid * ndtr(d1 - vol)
+        put = call - forward + grid
+        price = np.where(grid < k0, put, np.where(grid > k0, call, (call + put) / 2))
+        variance = (
+            2 * (np.gradient(grid) / grid ** 2 * price).sum(axis=1)
+            - (forward / k0 - 1)[:, 0] ** 2
+        ) / years
+        return np.sqrt(np.maximum(variance, 0.0)) * 100
+
+    def _build_iv_hist_vi_fix_series(
+        self, series: list[dict], live_ok: bool, start: datetime | None = None,
+        fixed: bool = False, m1: bool = False,
+    ) -> dict | None:
+        """日経VI（m1 なら VI 1限月）から先物の移動分を除いた系列（行使価格固定）。
+
+        先物が動くと、行使価格ごとのIVが同じでも、IVカーブ上の測る位置が
+        ずれてVIが動く。そのぶんを各時刻のIVカーブ（全行使価格の15分足IV）で
+            移動分 = VI(その時刻の先物) − VI(0の時点の先物)
+        と計算し、記録されたVIから引く。計算したVIの水準は記録値と少し
+        ずれるが、差し引きなので打ち消される。日経VI は1限月と2限月の
+        それぞれで計算し、日経VI と同じく30日に補間してから差を取る。
+        始まりと0の取り方は元のVIの線と同じ。
+        """
+        result: dict | None = self._build_iv_hist_vi_series(
+            series, live_ok, start, fixed, m1=m1
+        )
+        if result is None:
+            return None
+        now: datetime = self._iv_hist_now()
+
+        # まだ満期を過ぎていない限月を近い順に。1限月だけ、または2限月まで
+        portfolio: PortfolioData = self.option_engine.get_portfolio(self.portfolio_name)
+        fronts: list[tuple[datetime, ChainData]] = []
+        for c in portfolio.chains.values():
+            option: OptionData | None = next(iter(c.options.values()), None)
+            if (
+                option and option.option_expiry
+                and option.option_expiry.date() >= now.date()
+            ):
+                fronts.append((option.option_expiry, c))
+        fronts.sort(key=lambda f: f[0])
+        need: int = 1 if m1 else 2
+        if len(fronts) < need:
+            return None
+
+        months: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        for i, (expiry, chain) in enumerate(fronts[:need]):
+            # 標的が1限月と同じ先物なら、その値は2限月の先物価格ではない
+            own_tick: bool = i == 0 or (
+                getattr(chain, "underlying", None)
+                is not getattr(fronts[0][1], "underlying", None)
+            )
+            month = self._iv_hist_smile_vis(chain, expiry, result, live_ok, own_tick)
+            if month is None:
+                return None
+            months.append(month)
+
+        if m1:
+            _years, moved_vi, base_vi = months[0]
+        else:
+            # 30日への補間（分散×残存 で直線）。1限月が30日より長いときは1限月だけ
+            t1, moved1, base1 = months[0]
+            t2, moved2, base2 = months[1]
+            t30: float = 30 / ANNUAL_DAYS
+            w1 = np.clip((t2 - t30) / (t2 - t1), 0.0, 1.0)
+            target = np.maximum(t1, t30)
+            moved_vi, base_vi = (
+                np.sqrt((w1 * t1 * v1 ** 2 + (1 - w1) * t2 * v2 ** 2) / target)
+                for v1, v2 in ((moved1, moved2), (base1, base2))
+            )
+
+        # 引けの次の 17:00 に置いた0の点は、0のまま
+        points: list = [
+            (dt, d, v) if d == 0.0 and v == result["base"] and (
+                dt == result["start"] or result["base_dt"]
+                and dt == result["base_dt"].replace(hour=17, minute=0)
+            ) else (dt, d - float(m), v - float(m))
+            for (dt, d, v), m in zip(result["points"], moved_vi - base_vi)
+        ]
+        result.update({
+            "label": self.IV_HIST_VI_M1_FIX_LABEL if m1 else self.IV_HIST_VI_FIX_LABEL,
+            "is_vi_m1": False,
+            "is_vi_fix": True,
+            "color": self.IV_HIST_VI_M1_FIX_COLOR if m1 else self.IV_HIST_VI_FIX_COLOR,
+            "points": points,
+        })
+        return result
+
+    def _iv_hist_smile_vis(
+        self, chain: ChainData, expiry: datetime, vi_series: dict, live_ok: bool,
+        own_tick: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """1限月ぶんのIVカーブから、vi_series の各点の時刻について
+        (残存（年）, その時刻の先物でのVI, 0の時点の先物でのVI) を返す。
+        own_tick が False なら、ライブの先物価格は使わずDBの最後の分足を使う。"""
+        start: datetime = vi_series["start"]
+        base_dt: datetime = vi_series["base_dt"] or start
+        now: datetime = self._iv_hist_now()
+
+        # 先物価格: 0の時点（それ以前で最後の分足）と、各点の時刻
+        ohlc: dict = self._load_iv_hist_vi(
+            chain.chain_symbol.split(".")[0], min(start, base_dt)
+        )["ohlc"]
+        fut_dts: list[datetime] = sorted(ohlc)
+        if not fut_dts:
+            return None
+        base_forward: float = ohlc[
+            fut_dts[max(bisect.bisect_right(fut_dts, base_dt) - 1, 0)]
+        ][3]
+
+        # 行使価格ごとのIV: 先物より下はプット、上はコール（OTM側）
+        load_start: datetime = min(start, base_dt) - timedelta(days=1)
+        columns: list[tuple[float, dict, float]] = []     # (行使価格, 15分足IV, ライブIV)
+        for options, is_put in ((chain.puts, True), (chain.calls, False)):
+            for option in options.values():
+                strike: float = option.strike_price
+                if (strike <= base_forward) != is_put:
+                    continue
+                symbol: str = self._position_db_symbol({
+                    "cp": option.option_type, "strike": strike,
+                    "chain_symbol": chain.chain_symbol,
+                })
+                ivs: dict = self._load_iv_hist_bars(symbol, load_start)["ivs"]
+                if ivs:
+                    live: float = (option.mid_impv or 0.0) * 100 if live_ok else 0.0
+                    columns.append((strike, ivs, live))
+        columns.sort(key=lambda col: col[0])
+        bar_dts: list[datetime] = sorted({
+            dt for _k, ivs, _l in columns for dt in ivs if dt >= load_start
+        })
+        if not bar_dts:
+            return None
+
+        # 時刻×行使価格の表。最後の行は今（ライブ）
+        table = np.array([
+            [ivs.get(dt, np.nan) for _k, ivs, _l in columns] for dt in bar_dts
+        ] + [[live or np.nan for _k, _ivs, live in columns]])
+        # 気配が欠けた行使価格は直前の値で埋める
+        for i in range(1, len(table)):
+            table[i] = np.where(np.isnan(table[i]), table[i - 1], table[i])
+
+        tick = getattr(getattr(chain, "underlying", None), "tick", None)
+        live_price: float = (
+            (getattr(tick, "last_price", 0) or 0.0) if live_ok and own_tick else 0.0
+        )
+
+        # 各点（足の終わりの時刻）に、その足のIVカーブと先物の終値を合わせる
+        rows: list[int] = []
+        forwards: list[float] = []
+        years: list[float] = []
+        for dt, _d, _v in vi_series["points"]:
+            if dt == now and live_ok:
+                rows.append(len(bar_dts))
+            else:
+                rows.append(max(bisect.bisect_left(bar_dts, dt) - 1, 0))
+            if dt <= base_dt:
+                # 0の時点（先頭の点）は動いていない
+                forwards.append(base_forward if dt == base_dt else ohlc[
+                    fut_dts[max(bisect.bisect_right(fut_dts, dt) - 1, 0)]
+                ][3])
+            elif dt == now and live_price:
+                forwards.append(live_price)
+            else:
+                forwards.append(ohlc[
+                    fut_dts[max(bisect.bisect_left(fut_dts, dt) - 1, 0)]
+                ][3])
+            # 残存はIVの逆算（calculate_days_to_expiry）と同じ数え方
+            days: float = (expiry - dt.replace(tzinfo=None)).total_seconds() / 86400 + 1
+            years.append(max(days, 1 / 24) / ANNUAL_DAYS)
+
+        # 最初の点からIVのある行使価格だけを使う（途中で増えた分で段差を作らない）
+        used = ~np.isnan(table[min(rows)])
+        strikes = np.array([k for k, _ivs, _l in columns], dtype=float)[used]
+        if (
+            len(strikes) < 2
+            or min(forwards + [base_forward]) <= strikes[0]
+            or max(forwards + [base_forward]) >= strikes[-1]
+        ):
+            return None
+        smiles = table[rows][:, used] / 100
+        years_arr = np.array(years)
+        return (
+            years_arr,
+            self._smile_vi(strikes, smiles, np.array(forwards), years_arr),
+            self._smile_vi(strikes, smiles, np.full(len(rows), base_forward), years_arr),
+        )
+
     def _update_iv_history_chart(self) -> None:
         """IV推移タブを描く。中身が前回と同じなら描き直さない（毎秒の更新用）。"""
         # 1回の描画で全系列が同じ「今」を使う（ライブの点が同じ横位置に並ぶ）
@@ -11642,7 +11978,13 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             vi_lines.append((False, "日経VI"))
         if self.iv_hist_vi_m1_check.isChecked():
             vi_lines.append((True, self.IV_HIST_VI_M1_LABEL))
-        vi_fixed: bool = fixed_on and bool(vi_lines)
+        # 先物の移動分を除いたVI（行使価格固定）
+        vi_fix_lines: list[tuple[bool, str]] = []
+        if self.iv_hist_vi_fix_check.isChecked():
+            vi_fix_lines.append((False, self.IV_HIST_VI_FIX_LABEL))
+        if self.iv_hist_vi_m1_fix_check.isChecked():
+            vi_fix_lines.append((True, self.IV_HIST_VI_M1_FIX_LABEL))
+        vi_fixed: bool = fixed_on and bool(vi_lines or vi_fix_lines)
         no_base: list[str] = []         # 前日の引けの値が無くて出せない線
         ref_n: int = self.iv_hist_ref_sessions_combo.currentData()
         if ref_on:
@@ -11678,6 +12020,14 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             vi_series: list[dict] = []
             for m1, vi_label in vi_lines:
                 s = self._build_iv_hist_vi_series(
+                    series, live_ok, chart_start, vi_fixed, m1
+                )
+                if s:
+                    vi_series.append(s)
+                elif vi_fixed:
+                    no_base.append(vi_label)
+            for m1, vi_label in vi_fix_lines:
+                s = self._build_iv_hist_vi_fix_series(
                     series, live_ok, chart_start, vi_fixed, m1
                 )
                 if s:
@@ -11940,7 +12290,9 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self._iv_hist_up = []
         if self.iv_hist_up_check.isChecked():
             up: list[bool] = self._iv_hist_up_mask(
-                series, index, len(times), self.iv_hist_up_spin.value()
+                # 行使価格固定のVIは参考の線なので判定に入れない
+                [s for s in series if not s.get("is_vi_fix")],
+                index, len(times), self.iv_hist_up_spin.value()
             )
             self._iv_hist_up = up
             i = 0
@@ -12301,12 +12653,27 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             up[i] = ok and judged > 0
         return up
 
+    def _iv_hist_time_text(self, dt: datetime) -> str:
+        """カーソルの時刻。横軸の時刻は足の終わりなので、15分足は「始まり–終わり」
+        で出す（エントリー判定の時刻は足の始まり。並べて見比べられるように）。
+        形成中の足の終わりは今の時刻。足の無い時刻（建時刻など）はその時刻だけ。"""
+        if dt not in self._iv_hist_candles:
+            return dt.strftime("%m/%d %H:%M")
+        bar_start: datetime = dt.replace(
+            minute=dt.minute - dt.minute % 15, second=0, microsecond=0
+        )
+        forming: bool = bar_start != dt
+        if not forming:
+            bar_start -= timedelta(minutes=15)
+        text: str = f"{bar_start.strftime('%m/%d %H:%M')}–{dt.strftime('%H:%M')}"
+        return f"{text}（形成中）" if forming else text
+
     def _set_iv_hist_label(self, ix: int) -> None:
         """ix 番目の時刻の各系列の値（建IV比 と IV）を上のラベルに出す。"""
         if not self._iv_hist_times:
             return
         dt: datetime = self._iv_hist_times[ix]
-        parts: list[str] = [dt.strftime("%m/%d %H:%M")]
+        parts: list[str] = [self._iv_hist_time_text(dt)]
         if self._iv_hist_up and ix < len(self._iv_hist_up):
             parts.append(
                 "<b style='color:#00ff80'>▲全上向き</b>" if self._iv_hist_up[ix]
