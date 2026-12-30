@@ -47,6 +47,7 @@ except ImportError:
     )
     print("Faile to import cython option pricing model, please rebuild with cython in cmd.")
 from .algo import ElectronicEyeAlgo
+from .vi_fix import ViFixCalculator
 
 
 PRICING_MODELS: dict = {
@@ -80,6 +81,8 @@ class OptionEngine(BaseEngine):
         self.setting: dict = {}
         self.prev_day_option: PreviousDayOptionData = PreviousDayOptionData() # ADDED
         self.prev_day_vi: PreviousDayViData = PreviousDayViData(event_engine) # ADDED
+        # 日経VI固定・VI1限月固定（各チャートで共用）
+        self.vi_fix: ViFixCalculator = ViFixCalculator(self)
 
         self.load_setting()
         self.register_event()
