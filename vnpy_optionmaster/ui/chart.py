@@ -4199,6 +4199,15 @@ class EntrySignalChart(QtWidgets.QWidget):
 
     MAX_COLUMNS: int = 630
 
+    # VI下降線: VI1限月固定 が、回帰直線に沿って続けて下がっている区間。
+    # 画面の角度は窓の大きさとY軸で変わるので、傾きは 30分あたりのVIポイントで
+    # 決める。R² は直線への当てはまりで、段差や飛びを外すために高めにする。
+    VI_FALL_MINUTES: int = 30
+    VI_FALL_SLOPE: float = 0.35
+    VI_FALL_R2: float = 0.90
+    VI_FALL_MIN_BARS: int = 6       # 30分に6本に足りない時間足（15m〜）では出さない
+    VI_FALL_COLOR: str = "#ffa500"
+
     # 「セッション開始」から何セッションぶん遡るかの選択肢。細かいところは
     # 1刻み、長く遡るところは粗く。2セッションで約1営業日。
     SESSION_COUNTS: tuple[int, ...] = (
@@ -4362,6 +4371,33 @@ class EntrySignalChart(QtWidgets.QWidget):
         )
         self.max_bars_spin.valueChanged.connect(self._redraw_only)
 
+        # 過去の足を「最大」本数ずつめくる。開始・終了の欄も一緒に動く。
+        self.page_back_button: QtWidgets.QPushButton = QtWidgets.QPushButton("◀ 前")
+        self.page_back_button.setToolTip(
+            "今の表示のすぐ前（古い側）の「最大」本数を表示します。\n"
+            "開始・終了の時刻も動き、「セッション開始」「現在」はOFFになります\n"
+            "（過去を見ている間はティックで動きません）。"
+        )
+        self.page_back_button.clicked.connect(self._page_back)
+        self.page_next_button: QtWidgets.QPushButton = QtWidgets.QPushButton("次 ▶")
+        self.page_next_button.setToolTip(
+            "今の表示のすぐ次（新しい側）の「最大」本数を表示します。\n"
+            "最新の足に届いたら「現在」がONに戻り、リアルタイムの更新に戻ります。"
+        )
+        self.page_next_button.clicked.connect(self._page_next)
+        self.page_latest_button: QtWidgets.QPushButton = QtWidgets.QPushButton("最新")
+        self.page_latest_button.setToolTip(
+            "「セッション開始」「現在」をONにして、最新の表示に戻ります。"
+        )
+        self.page_latest_button.clicked.connect(self._page_latest)
+        for button in (
+            self.page_back_button, self.page_next_button, self.page_latest_button
+        ):
+            button.setFixedWidth(56)
+        # めくる前の（セッション開始, 現在）。過去を見たまま閉じても、次に
+        # 開いたときは元の表示から始める。めくっていない間は None。
+        self._paged_from: tuple[bool, bool] | None = None
+
         # Which of the series are drawn, and how solid their fills are.
         # プット・コールは IV推移 と同じ2つのチェック（Δごとにプットとコールを一緒に
         # 出す）。色も IV推移 と同じ決め方（_pin_colors）。
@@ -4441,6 +4477,29 @@ class EntrySignalChart(QtWidgets.QWidget):
             "先物の移動分の除き方と基準の取り方は 日経VI固定 と同じ。\n"
             "限月が替わる所では値が飛びます。"
         )
+
+        # VI1限月固定 の下降の検知（回帰直線）
+        self.vi_fall_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("VI下降線")
+        self.vi_fall_check.setChecked(True)
+        self.vi_fall_check.setToolTip(
+            f"VI1限月固定 が {self.VI_FALL_MINUTES}分以上続けて下がっている区間に、"
+            "回帰直線（オレンジ）を引きます。\n"
+            f"条件: 傾きが右の値以上の下げ、直線への当てはまり R² {self.VI_FALL_R2:.2f} 以上。\n"
+            "確定した足だけで判定し、線の始まりから30分たった時点で初めて出ます\n"
+            "（札の時刻が検知した時刻）。時間足は 1m と 5m のときだけ。"
+        )
+        self.vi_fall_check.toggled.connect(self._redraw_only)
+        self.vi_fall_spin: QtWidgets.QDoubleSpinBox = QtWidgets.QDoubleSpinBox()
+        self.vi_fall_spin.setRange(0.05, 3.00)
+        self.vi_fall_spin.setSingleStep(0.05)
+        self.vi_fall_spin.setDecimals(2)
+        self.vi_fall_spin.setValue(self.VI_FALL_SLOPE)
+        self.vi_fall_spin.setSuffix("/30分")
+        self.vi_fall_spin.setToolTip(
+            "VI下降線 を出す傾き（30分あたりの下げ幅、VIポイント）。\n"
+            "大きくすると急な下げだけになります。"
+        )
+        self.vi_fall_spin.valueChanged.connect(self._redraw_only)
 
         # 約定枚数パネル（買い手が攻めた枚数を上、売り手が攻めた枚数を下）
         self.volume_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("枚数")
@@ -4532,12 +4591,17 @@ class EntrySignalChart(QtWidgets.QWidget):
         hbox.addWidget(self.interval_combo)
         hbox.addWidget(QtWidgets.QLabel("最大"))
         hbox.addWidget(self.max_bars_spin)
+        hbox.addWidget(self.page_back_button)
+        hbox.addWidget(self.page_next_button)
+        hbox.addWidget(self.page_latest_button)
         hbox.addWidget(QtWidgets.QLabel("表示"))
         hbox.addWidget(self.ref_check)
         hbox.addWidget(self.ref01_check)
         hbox.addWidget(self.sigma_check)
         hbox.addWidget(self.vi_check)
         hbox.addWidget(self.vi_m1_check)
+        hbox.addWidget(self.vi_fall_check)
+        hbox.addWidget(self.vi_fall_spin)
         hbox.addWidget(self.volume_check)
         hbox.addWidget(QtWidgets.QLabel("高さ"))
         hbox.addWidget(self.panel_ratio_combo)
@@ -4577,6 +4641,9 @@ class EntrySignalChart(QtWidgets.QWidget):
         self._sync_end_edit()
 
     def _save_settings(self) -> None:
+        auto_start, now_end = self._paged_from or (
+            self.auto_start_check.isChecked(), self.now_end_check.isChecked()
+        )
         data: dict = {
             "window_width": self.width(),
             "window_height": self.height(),
@@ -4590,6 +4657,8 @@ class EntrySignalChart(QtWidgets.QWidget):
             "show_sigma": self.sigma_check.isChecked(),
             "show_vi": self.vi_check.isChecked(),
             "show_vi_m1": self.vi_m1_check.isChecked(),
+            "show_vi_fall": self.vi_fall_check.isChecked(),
+            "vi_fall_slope": self.vi_fall_spin.value(),
             "show_volume": self.volume_check.isChecked(),
             "panel_ratio": self.panel_ratio_combo.currentText(),
             "fixed_reference": self.fixed_ref_check.isChecked(),
@@ -4598,9 +4667,9 @@ class EntrySignalChart(QtWidgets.QWidget):
                 [start.isoformat(), end.isoformat()]
                 for start, end in self._range_trends
             ],
-            "auto_start": self.auto_start_check.isChecked(),
+            "auto_start": auto_start,
             "session_count": self.session_count(),
-            "now_end": self.now_end_check.isChecked(),
+            "now_end": now_end,
             "tick_update": self.tick_check.isChecked(),
         }
         save_json(self.SETTING_FILENAME, data)
@@ -4633,6 +4702,8 @@ class EntrySignalChart(QtWidgets.QWidget):
         self.sigma_check.setChecked(data.get("show_sigma", True))
         self.vi_check.setChecked(data.get("show_vi", True))
         self.vi_m1_check.setChecked(data.get("show_vi_m1", True))
+        self.vi_fall_check.setChecked(data.get("show_vi_fall", True))
+        self.vi_fall_spin.setValue(data.get("vi_fall_slope", self.VI_FALL_SLOPE))
         self.volume_check.setChecked(data.get("show_volume", True))
         ratio_index: int = self.panel_ratio_combo.findText(data.get("panel_ratio", ""))
         if ratio_index >= 0:
@@ -4755,6 +4826,7 @@ class EntrySignalChart(QtWidgets.QWidget):
         self.start_edit.setEnabled(False)
 
     def _on_auto_start_toggled(self, checked: bool) -> None:
+        self._paged_from = None
         self.start_edit.setEnabled(not checked)
         if checked:
             self._sync_start_edit()
@@ -4778,6 +4850,7 @@ class EntrySignalChart(QtWidgets.QWidget):
         self.end_edit.setEnabled(False)
 
     def _on_now_end_toggled(self, checked: bool) -> None:
+        self._paged_from = None
         self.end_edit.setEnabled(not checked)
         if checked:
             self._sync_end_edit()
@@ -4786,6 +4859,96 @@ class EntrySignalChart(QtWidgets.QWidget):
     def _on_end_changed(self, *_args) -> None:
         if not self.now_end_check.isChecked():
             self.run_analysis()
+
+    # ---------------------------------------------------------- 過去をめくる
+    def _bar_times(self, start: datetime, end: datetime) -> list[datetime]:
+        """start〜end に始まる1分足からできる足の時刻（build_buckets と同じ足）。"""
+        minutes: int = self._interval_minutes()
+        bars: list = _load_futures_minutes(
+            f"nk-{self.month_combo.currentText()}", start, end, ("atm_iv",)
+        )
+        return sorted({
+            self.bucket_floor(bar.datetime, minutes) for bar in bars if bar.atm_iv
+        })
+
+    def _set_window(
+        self, start: datetime, end: datetime, auto_start: bool, now_end: bool
+    ) -> None:
+        """開始・終了の欄とチェックをまとめて変えて、1回だけ読み込む。"""
+        for box, checked, edit, value in (
+            (self.auto_start_check, auto_start, self.start_edit, start),
+            (self.now_end_check, now_end, self.end_edit, end),
+        ):
+            for widget in (box, edit):
+                widget.blockSignals(True)
+            box.setChecked(checked)
+            edit.setDateTime(QtCore.QDateTime(
+                QtCore.QDate(value.year, value.month, value.day),
+                QtCore.QTime(value.hour, value.minute)
+            ))
+            edit.setEnabled(not checked)
+            for widget in (box, edit):
+                widget.blockSignals(False)
+        self._sync_start_edit()
+        self._sync_end_edit()
+        self.run_analysis()
+
+    def _page_back(self) -> None:
+        """今の表示のすぐ前の「最大」本数。"""
+        count: int = self.max_bars_spin.value()
+        edge: datetime = self._rows[0]["dt"] if self._rows else self._start_datetime()
+        last: datetime = edge - timedelta(minutes=1)
+        # 休場をはさむと同じ本数でも期間が延びるので、足りるまで広げて探す
+        days: float = 5 + count * self._interval_minutes() / 60 / 12
+        times: list[datetime] = []
+        while True:
+            times = self._bar_times(last - timedelta(days=days), last)
+            if len(times) > count or days > 400:
+                break
+            days *= 3
+        if not times:
+            self.status_label.setText("これより前のデータはありません")
+            return
+        if self._paged_from is None:
+            self._paged_from = (
+                self.auto_start_check.isChecked(), self.now_end_check.isChecked()
+            )
+        self._set_window(times[-count:][0], last, False, False)
+
+    def _page_next(self) -> None:
+        """今の表示のすぐ次の「最大」本数。最新に届いたらリアルタイムに戻る。"""
+        if self.now_end_check.isChecked():
+            self.status_label.setText("最新の足まで表示しています")
+            return
+        count: int = self.max_bars_spin.value()
+        minutes: int = self._interval_minutes()
+        edge: datetime = (
+            self._rows[-1]["dt"] + timedelta(minutes=minutes)
+            if self._rows else self._end_datetime()
+        )
+        now: datetime = datetime.now(DB_TZ)
+        times: list[datetime] = self._bar_times(edge, now)
+        if len(times) > count:
+            if self._paged_from is None:
+                self._paged_from = (
+                    self.auto_start_check.isChecked(), self.now_end_check.isChecked()
+                )
+            self._set_window(
+                times[0], times[count - 1] + timedelta(minutes=minutes - 1), False, False
+            )
+            return
+        # 残りが「最大」本数に満たない: 最新の表示に戻す。「セッション開始」の
+        # 範囲では次の足から続かないときは、開始を次の足に固定したままにする。
+        if not times or self._auto_start_datetime() <= times[0]:
+            self._page_latest()
+        else:
+            self._set_window(times[0], now, False, True)
+
+    def _page_latest(self) -> None:
+        """「セッション開始」「現在」をONにして、最新の表示に戻る。"""
+        self._paged_from = None
+        now: datetime = datetime.now(DB_TZ)
+        self._set_window(now, now, True, True)
 
     def _on_tick_toggled(self, checked: bool) -> None:
         if checked and self.isVisible():
@@ -5036,6 +5199,146 @@ class EntrySignalChart(QtWidgets.QWidget):
             )
 
         return build(highs, True), build(lows, False)
+
+    @classmethod
+    def vi_fall_lines(
+        cls, rows: list[dict], minutes: int, slope: float, now: datetime
+    ) -> list[dict]:
+        """VI1限月固定（d_vi_m1）が続けて下がっている区間の回帰直線。
+
+        古い足から順に、VI_FALL_MINUTES ぶんの回帰が「傾き -slope/30分 以下、
+        R² が VI_FALL_R2 以上」になった所で検知し、条件が続く間は1本ずつ延ばす。
+        直近5本の平均が直線から上へ離れたら終わり。線は区間の一番低い足まで
+        （下がり止まった後の足を含めない）。形成中の足は使わない。
+        """
+        if minutes * cls.VI_FALL_MIN_BARS > cls.VI_FALL_MINUTES:
+            return []
+        limit: float = -slope / 30
+        max_gap: float = max(5, minutes * 2)
+        tail: int = 5
+
+        # 時刻が空いた所と、基準が替わる所では区間を分ける
+        runs: list[list[dict]] = []
+        for r in rows:
+            if r.get("d_vi_m1") is None or r["dt"] + timedelta(minutes=minutes) > now:
+                continue
+            prev: dict | None = runs[-1][-1] if runs else None
+            if (
+                prev is None or prev.get("ref") != r.get("ref")
+                or (r["dt"] - prev["dt"]).total_seconds() / 60 > max_gap
+            ):
+                runs.append([])
+            runs[-1].append(r)
+
+        found: list[dict] = []
+        for run in runs:
+            n: int = len(run)
+            x: list[float] = [
+                (r["dt"] - run[0]["dt"]).total_seconds() / 60 for r in run
+            ]
+            y: list[float] = [r["d_vi_m1"] for r in run]
+            # 累計を持っておき、どの区間の回帰も足し引きだけで出す
+            sums: list[tuple] = [(0.0, 0.0, 0.0, 0.0, 0.0)]
+            for a, b in zip(x, y):
+                s = sums[-1]
+                sums.append((
+                    s[0] + a, s[1] + b, s[2] + a * a, s[3] + a * b, s[4] + b * b
+                ))
+
+            def fit(i: int, j: int) -> tuple[float, float, float, float]:
+                """i〜j本目の（傾き, 切片, R², 残差の標準偏差）"""
+                m: int = j - i + 1
+                sx, sy, sxx, sxy, syy = (
+                    q - p for p, q in zip(sums[i], sums[j + 1])
+                )
+                vx: float = sxx - sx * sx / m
+                vy: float = syy - sy * sy / m
+                cov: float = sxy - sx * sy / m
+                if vx <= 0 or vy <= 1e-12:
+                    return 0.0, sy / m, 0.0, 0.0
+                k: float = cov / vx
+                rest: float = max(vy - k * cov, 0.0)
+                return k, (sy - k * sx) / m, 1 - rest / vy, (rest / m) ** 0.5
+
+            def falling(line: tuple) -> bool:
+                return line[0] <= limit and line[2] >= cls.VI_FALL_R2
+
+            i: int = 0
+            j: int = 0
+            while i < n:
+                while j < n and x[j] - x[i] + minutes < cls.VI_FALL_MINUTES:
+                    j += 1
+                if j >= n:
+                    break
+                line: tuple = fit(i, j)
+                if j - i + 1 < cls.VI_FALL_MIN_BARS or not falling(line):
+                    i += 1
+                    continue
+
+                first: int = j              # 検知した足
+                while j + 1 < n:
+                    above: float = sum(
+                        y[k] - line[0] * x[k] - line[1]
+                        for k in range(j + 2 - tail, j + 2)
+                    ) / tail
+                    longer: tuple = fit(i, j + 1)
+                    if above > 1.5 * max(line[3], 0.02) or not falling(longer):
+                        break
+                    j += 1
+                    line = longer
+
+                low: int = min(range(first, j + 1), key=lambda k: y[k])
+                trimmed: tuple = fit(i, low)
+                if falling(trimmed):
+                    line = trimmed
+                else:
+                    low = j
+                found.append({
+                    "start": run[i]["dt"], "end": run[low]["dt"],
+                    "detected": run[first]["dt"] + timedelta(minutes=minutes),
+                    "y0": line[0] * x[i] + line[1],
+                    "y1": line[0] * x[low] + line[1],
+                    "slope": line[0] * 30, "r2": line[2],
+                    "minutes": int(x[low] - x[i]) + minutes,
+                })
+                i = j + 1
+        return found
+
+    def _draw_vi_falls(self, layer, rows: list[dict]) -> None:
+        """VI下降線。判定は読み込んだ全部の足で行う（表示の左端が流れても、
+        引いた線の位置が変わらないように）。"""
+        if not (self.vi_fall_check.isChecked() and self.vi_m1_check.isChecked()):
+            return
+        lines: list[dict] = self.vi_fall_lines(
+            self._all_rows, self._interval_minutes(), self.vi_fall_spin.value(),
+            datetime.now(DB_TZ),
+        )
+        index: dict[datetime, int] = {r["dt"]: i for i, r in enumerate(rows)}
+        for line in lines:
+            x1: int | None = index.get(line["end"])
+            if x1 is None:
+                continue
+            x0: int | None = index.get(line["start"])
+            y0: float = line["y0"]
+            if x0 is None:      # 始まりが表示の左の外: 左端から描く
+                x0 = 0
+                whole: float = (line["end"] - line["start"]).total_seconds()
+                part: float = (rows[0]["dt"] - line["start"]).total_seconds()
+                y0 += (line["y1"] - y0) * part / whole
+            layer.plot(
+                [x0, x1], [y0, line["y1"]], color=self.VI_FALL_COLOR,
+                linewidth=2.5, alpha=0.95, zorder=2.9,
+            )
+            # 札は線の終わりの左下（右に出すと、今続いている線では端で切れる）
+            at_left: bool = x1 < len(rows) * 0.15
+            layer.annotate(
+                f"▼{line['detected']:%H:%M}検知 {line['slope']:+.2f}/30分 "
+                f"{line['minutes']}分",
+                xy=(x1, line["y1"]), xytext=(6 if at_left else -6, -12),
+                color=self.VI_FALL_COLOR, fontsize=9, va="center",
+                ha="left" if at_left else "right", zorder=4.5,
+                bbox=dict(fc="#101418"),
+            )
 
     @staticmethod
     def apply_volume_delta(r: dict, prev: dict | None) -> None:
@@ -6154,6 +6457,8 @@ class EntrySignalChart(QtWidgets.QWidget):
                 if v is not None:
                     all_values.append(v)
             draw_iv_line(xs, ys, color, "--", 2.5 if line_mode else 2.7)
+
+        self._draw_vi_falls(iv, rows)
 
         # ---- ATM ±0.5σ, the same band 株価チャート's iv_item draws
         # atm_iv_daily = ATM IV(年率%) / √252 — one day's implied move — and the
