@@ -284,11 +284,10 @@ class OptionEngine(BaseEngine):
                         pricing_impv = pricing_impv_data.get(key, 0)
 
                         if pricing_impv:
-                            call: OptionData = chain.calls[index]
-                            call.pricing_impv = pricing_impv
-
-                            put: OptionData = chain.puts[index]
-                            put.pricing_impv = pricing_impv
+                            # コールだけ・プットだけの行使価格もある
+                            for option in (chain.calls.get(index), chain.puts.get(index)):
+                                if option:
+                                    option.pricing_impv = pricing_impv
 
     def save_data(self) -> None:
         """"""

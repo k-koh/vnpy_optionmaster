@@ -4197,7 +4197,7 @@ class EntrySignalChart(QtWidgets.QWidget):
     DAILY_END_HOUR: int = 15
     DAILY_END_MINUTE: int = 45
 
-    MAX_COLUMNS: int = 800
+    MAX_COLUMNS: int = 630
 
     # 「セッション開始」から何セッションぶん遡るかの選択肢。細かいところは
     # 1刻み、長く遡るところは粗く。2セッションで約1営業日。
@@ -7395,6 +7395,12 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self._update_timer.timeout.connect(self._on_update_timer)
         self._pending_update: bool = False
 
+        # 自動のIV感応度。{銘柄: 先物1円あたりのIV変化（%）。データ不足は None}
+        self._iv_auto_rows: bool = False
+        self._iv_betas: dict[str, float | None] = {}
+        # 先物の動きで説明できないIVの変動幅。{銘柄: {時間: (下側, 上側)（%）}}
+        self._iv_ranges: dict[str, dict[int, tuple[float, float]]] = {}
+
         # IV推移タブ: 銘柄ごとのIV（DBから読んだもの）と、描いた中身の
         # 署名（同じなら描き直さない）、カーソル用に描いた系列。
         self._iv_hist_cache: dict[str, dict] = {}
@@ -7618,19 +7624,17 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self.price_range_spin.setMinimum(1000)
         self.price_range_spin.setMaximum(20000)
         self.price_range_spin.setSingleStep(1000)
-        self.price_range_spin.setValue(5000)
+        self.price_range_spin.setValue(self.DEFAULT_PRICE_RANGE)
 
-        self.step_combo: QtWidgets.QComboBox = QtWidgets.QComboBox()
-        self.step_combo.addItems(["0.5σ", "1.0σ"])
-        # Re-run analysis when the price scope / step changes (auto-refresh).
+        # Re-run analysis when the price scope changes (auto-refresh).
         self.price_range_spin.valueChanged.connect(self._on_scope_changed)
-        self.step_combo.currentIndexChanged.connect(self._on_scope_changed)
 
-        self.days_spin: QtWidgets.QSpinBox = QtWidgets.QSpinBox()
-        self.days_spin.setSuffix(" 日")
-        self.days_spin.setMinimum(0)
-        self.days_spin.setMaximum(30)
-        self.days_spin.setValue(1)
+        # どれだけ後を計算するか
+        self.horizon_combo: QtWidgets.QComboBox = QtWidgets.QComboBox()
+        for hours in self.HORIZON_HOURS:
+            self.horizon_combo.addItem(self._hours_text(hours), hours)
+        self.horizon_combo.setCurrentIndex(self.horizon_combo.findData(self.DEFAULT_HORIZON))
+        self.horizon_combo.currentIndexChanged.connect(self._on_scope_changed)
 
         self.iv_sensitivity_spin: QtWidgets.QDoubleSpinBox = QtWidgets.QDoubleSpinBox()
         self.iv_sensitivity_spin.setSuffix(" %/0.5σ")
@@ -7640,46 +7644,46 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self.iv_sensitivity_spin.setValue(-1.0)
         self.iv_sensitivity_spin.setDecimals(2)
 
-        # Auto-estimate IV感応度 from historical spot-vol regression
+        # 手で値を変えたら、自動（行ごとの値）をやめてその値を全行に使う
+        self.iv_sensitivity_spin.valueChanged.connect(self._stop_iv_auto)
+
+        # 行ごとに、その行使価格のIVの動きから推定する
         self.iv_auto_btn: QtWidgets.QPushButton = QtWidgets.QPushButton("自動")
         self.iv_auto_btn.setToolTip(
-            "過去の ATM IV 日次変化と先物日次変化の回帰から\n"
-            "IV感応度 (%IV / +0.5σ) を自動推定します"
+            "オプションの行ごとに、先物の動きに対するIVの変わり方を参照日数ぶんから求めます。\n"
+            "損益の図に、全部の行のIVが普段の変動幅の下限まで下がった場合（IV低下）と\n"
+            "上限まで上がった場合（IV上昇）の線も出します。幅はおよそ8割が収まる広さです。\n"
+            "IV感応度の欄を手で変えると、自動をやめてその値を全部の行に使います。"
         )
         self.iv_auto_btn.clicked.connect(self._auto_iv_sensitivity)
 
-        # Reset IV感応度 to the ATM IV変動値 per +0.5σ (recent 参照日数).
-        self.iv_reset_btn: QtWidgets.QPushButton = QtWidgets.QPushButton("ATM既定")
-        self.iv_reset_btn.setToolTip(
-            "IV感応度を「0.5σ ATM IV変動値 / +0.5σ」に設定します。\n"
-            "= 0.5 × 日次ATM IV(%) = 株価チャットのATM 0.5σバンド（≈0.9%/+0.5σ）"
-        )
-        self.iv_reset_btn.clicked.connect(self._reset_iv_sensitivity)
-
-        # 自動計算の参照日数 と デルタ種別（ポジションに合わせる）
+        # 自動計算の参照日数
         self.iv_auto_days_spin: QtWidgets.QSpinBox = QtWidgets.QSpinBox()
         self.iv_auto_days_spin.setSuffix(" 日")
         self.iv_auto_days_spin.setMinimum(1)
         self.iv_auto_days_spin.setMaximum(90)
-        self.iv_auto_days_spin.setValue(3)
-        self.iv_auto_days_spin.setToolTip("自動計算で参照する直近日数")
+        self.iv_auto_days_spin.setValue(self.IV_AUTO_DAYS)
+        self.iv_auto_days_spin.setToolTip(
+            "IV感応度（先物の動きに対するIVの変わり方）を求める直近日数。データのある日で数えます。\n"
+            "IVの変動幅は、短いと狭く出すぎるので、いつも20日ぶん以上から求めます。\n"
+            "変えたあとは「自動」を押し直してください。"
+        )
 
-        self.iv_auto_delta_combo: QtWidgets.QComboBox = QtWidgets.QComboBox()
-        self.iv_auto_delta_combo.addItems(
-            ["Put Δ0.10", "ATM (Δ0.50)", "Call Δ0.10", "全デルタ"]
+        # 自動で決めた行ごとの値
+        self.iv_auto_label: QtWidgets.QLabel = QtWidgets.QLabel("")
+        self.iv_auto_label.setWordWrap(True)
+        self.iv_auto_label.setToolTip(
+            "行ごと: 先物 +0.5σ あたりのIV変化（%）と、\n"
+            "　（ ）内は経過時間までのIV変動幅（%、およそ8割が収まる）\n"
+            "損益: 先物が今の値段のまま経過時間が過ぎたとき（千円）"
         )
-        self.iv_auto_delta_combo.setToolTip(
-            "自動計算で使うIVのデルタ種別（ポジションに合わせて選択）"
-        )
+        self.iv_auto_label.hide()
 
         self.show_legs_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("個別ポジション")
         self.show_legs_check.setChecked(True)
 
         self.show_expiry_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("満期線")
         self.show_expiry_check.setChecked(True)
-
-        button: QtWidgets.QPushButton = QtWidgets.QPushButton("分析実行")
-        button.clicked.connect(self.run_analysis)
 
         # Chart tabs (left side)
         self.chart_tabs: QtWidgets.QTabWidget = QtWidgets.QTabWidget()
@@ -7917,34 +7921,26 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         mode_hbox.addWidget(self.mode_combo)
         mode_hbox.addStretch()
 
-        # Common controls — use a form-style grid
-        ctrl_grid: QtWidgets.QGridLayout = QtWidgets.QGridLayout()
-        ctrl_grid.addWidget(QtWidgets.QLabel("価格範囲"), 0, 0)
-        ctrl_grid.addWidget(self.price_range_spin, 0, 1)
-        ctrl_grid.addWidget(QtWidgets.QLabel("ステップ"), 0, 2)
-        ctrl_grid.addWidget(self.step_combo, 0, 3)
-        ctrl_grid.addWidget(QtWidgets.QLabel("日数"), 1, 0)
-        ctrl_grid.addWidget(self.days_spin, 1, 1)
-        ctrl_grid.addWidget(QtWidgets.QLabel("IV感応度"), 1, 2)
-        ctrl_grid.addWidget(self.iv_sensitivity_spin, 1, 3)
-        ctrl_grid.addWidget(self.iv_auto_btn, 1, 4)
-        ctrl_grid.addWidget(QtWidgets.QLabel("参照日数"), 1, 5)
-        ctrl_grid.addWidget(self.iv_auto_days_spin, 1, 6)
-        ctrl_grid.addWidget(QtWidgets.QLabel("Δ種別"), 1, 7)
-        ctrl_grid.addWidget(self.iv_auto_delta_combo, 1, 8)
-        ctrl_grid.addWidget(self.iv_reset_btn, 1, 9)
-
-        btn_hbox: QtWidgets.QHBoxLayout = QtWidgets.QHBoxLayout()
-        btn_hbox.addWidget(self.show_legs_check)
-        btn_hbox.addWidget(self.show_expiry_check)
-        btn_hbox.addStretch()
-        btn_hbox.addWidget(button)
+        # 共通の操作欄（1行に左詰め）。下に、自動で決めた値と損益を1つの欄で出す
+        ctrl_hbox: QtWidgets.QHBoxLayout = QtWidgets.QHBoxLayout()
+        for name, widget in (
+            ("価格範囲", self.price_range_spin), ("経過時間", self.horizon_combo),
+            ("IV感応度", self.iv_sensitivity_spin), ("参照日数", self.iv_auto_days_spin),
+        ):
+            ctrl_hbox.addWidget(QtWidgets.QLabel(name))
+            ctrl_hbox.addWidget(widget)
+            ctrl_hbox.addSpacing(8)
+        ctrl_hbox.addWidget(self.iv_auto_btn)
+        ctrl_hbox.addSpacing(16)
+        ctrl_hbox.addWidget(self.show_legs_check)
+        ctrl_hbox.addWidget(self.show_expiry_check)
+        ctrl_hbox.addStretch()
 
         right_vbox: QtWidgets.QVBoxLayout = QtWidgets.QVBoxLayout()
         right_vbox.addLayout(mode_hbox)
         right_vbox.addWidget(self.sim_group, stretch=3)
-        right_vbox.addLayout(ctrl_grid)
-        right_vbox.addLayout(btn_hbox)
+        right_vbox.addLayout(ctrl_hbox)
+        right_vbox.addWidget(self.iv_auto_label)
         right_vbox.addWidget(self.result_table, stretch=1)
         right_panel.setLayout(right_vbox)
 
@@ -8001,13 +7997,13 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             "mode": self.mode_combo.currentIndex(),
             "sim_positions": sim_positions_data,
             "price_range": self.price_range_spin.value(),
-            "step": self.step_combo.currentText(),
-            "days": self.days_spin.value(),
             "iv_sensitivity": self.iv_sensitivity_spin.value(),
             "iv_auto_days": self.iv_auto_days_spin.value(),
-            "iv_auto_delta": self.iv_auto_delta_combo.currentText(),
+            "iv_auto_rows": self._iv_auto_rows,
+            "horizon_hours": self.horizon_combo.currentData(),
             "show_legs": self.show_legs_check.isChecked(),
             "show_expiry": self.show_expiry_check.isChecked(),
+            "defaults_ver": self.DEFAULTS_VER,
             "iv_hist_defaults_ver": self.IV_HIST_DEFAULTS_VER,
             "iv_hist_interval": self.iv_hist_interval_combo.currentText(),
             "iv_hist_show_vi_m1_fix": self.iv_hist_vi_m1_fix_check.isChecked(),
@@ -8037,14 +8033,18 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             return
 
         self.mode_combo.setCurrentIndex(data.get("mode", 0))
-        self.price_range_spin.setValue(data.get("price_range", 5000))
-        self.days_spin.setValue(data.get("days", 1))
+        # 既定値を変えたあとの最初の起動だけ、保存値を捨てて新しい既定値にする
+        if data.get("defaults_ver", 1) < self.DEFAULTS_VER:
+            for key in ("price_range", "horizon_hours", "iv_auto_days"):
+                data.pop(key, None)
+        self.price_range_spin.setValue(data.get("price_range", self.DEFAULT_PRICE_RANGE))
         self.iv_sensitivity_spin.setValue(data.get("iv_sensitivity", -1.0))
-        self.iv_auto_days_spin.setValue(data.get("iv_auto_days", 3))
-        _auto_delta = data.get("iv_auto_delta", "")
-        _adi = self.iv_auto_delta_combo.findText(_auto_delta)
-        if _adi >= 0:
-            self.iv_auto_delta_combo.setCurrentIndex(_adi)
+        self.iv_auto_days_spin.setValue(data.get("iv_auto_days", self.IV_AUTO_DAYS))
+        self._iv_auto_rows = data.get("iv_auto_rows", False)
+        horizon: int = self.horizon_combo.findData(data.get("horizon_hours", self.DEFAULT_HORIZON))
+        self.horizon_combo.blockSignals(True)
+        self.horizon_combo.setCurrentIndex(horizon)
+        self.horizon_combo.blockSignals(False)
         self.show_legs_check.setChecked(data.get("show_legs", True))
         self.show_expiry_check.setChecked(data.get("show_expiry", True))
         # 既定値を変えたあとの最初の起動だけ、変えた項目の保存値を捨てて新しい
@@ -8123,10 +8123,6 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         if splitter_sizes and len(splitter_sizes) == self.splitter.count():
             self.splitter.setSizes([int(s) for s in splitter_sizes])
 
-        step_text: str = data.get("step", "0.5σ")
-        idx: int = self.step_combo.findText(step_text)
-        if idx >= 0:
-            self.step_combo.setCurrentIndex(idx)
 
         # Restore simulation positions (reconnect to live data)
         for pos_data in data.get("sim_positions", []):
@@ -8199,8 +8195,10 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 self._run_sim_analysis()
                 if self._iv_hist_tab_shown():
                     self._update_iv_history_chart()
-            if not self._update_timer.isActive():
-                self._update_timer.start()
+        else:
+            self._run_portfolio_analysis()
+        if not self._update_timer.isActive():
+            self._update_timer.start()
 
     # ------------------------------------------------------------------
     #  Simulation panel helpers
@@ -8208,12 +8206,15 @@ class PayoffDiagramChart(QtWidgets.QWidget):
     def _toggle_mode(self) -> None:
         is_sim: bool = self.mode_combo.currentIndex() == 1
         self.sim_group.setVisible(is_sim)
+        self.iv_auto_btn.setEnabled(is_sim)     # 行ごとの推定なので、行のあるモードだけ
+        self.iv_auto_days_spin.setEnabled(is_sim)
         if is_sim:
             self._populate_months()
-            if self.isVisible():        # 閉じている間は動かさない（showEvent で始める）
-                self._update_timer.start()
         else:
-            self._update_timer.stop()
+            self.iv_auto_label.hide()
+        if self.isVisible():        # 閉じている間は動かさない（showEvent で始める）
+            self.run_analysis()
+            self._update_timer.start()
 
     def _populate_months(self) -> None:
         """Populate contract month combo from available chains."""
@@ -8572,16 +8573,8 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             tick = 5.0 if price >= 300 else 1.0
         return math.floor(price / tick) * tick
 
-    def _step_sigma(self) -> float:
-        """Parse the ステップ combo ('0.5σ' / '1.0σ') → float σ increment."""
-        txt = self.step_combo.currentText().replace("σ", "").strip()
-        try:
-            return float(txt)
-        except ValueError:
-            return 0.5
-
     def _on_scope_changed(self, *_args) -> None:
-        """Re-run analysis when 価格範囲 / ステップ changes (auto-refresh)."""
+        """Re-run analysis when 価格範囲 / 経過時間 changes (auto-refresh)."""
         if self.mode_combo.currentIndex() == 1:
             if self.sim_positions:
                 self.run_analysis()
@@ -8591,12 +8584,12 @@ class PayoffDiagramChart(QtWidgets.QWidget):
     @staticmethod
     def _build_price_levels(
         ref_price: float, base: float | None, daily_iv: float | None,
-        price_range: float, step_sigma: float,
+        price_range: float,
     ) -> list[tuple[float, str]]:
         """Descending (price, label) rows for the result table.
 
         Price levels sit on a σ grid anchored at 前日終値 (base):
-        price = base × (1 + dailyIV × σ), σ stepped by step_sigma, kept within
+        price = base × (1 + dailyIV × σ), σ stepped by 0.5, kept within
         [ref_price ± price_range]. Always includes 前日終値(±0) and 現在.
         Falls back to a fixed 500pt descending grid when base/dailyIV missing.
         """
@@ -8606,11 +8599,11 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         if base and daily_iv:
             lo_sig: float = (lo / base - 1.0) / daily_iv
             hi_sig: float = (hi / base - 1.0) / daily_iv
-            k_lo: int = int(math.ceil(lo_sig / step_sigma))
-            k_hi: int = int(math.floor(hi_sig / step_sigma))
+            k_lo: int = int(math.ceil(lo_sig / 0.5))
+            k_hi: int = int(math.floor(hi_sig / 0.5))
             seen_zero: bool = False
             for k in range(k_lo, k_hi + 1):
-                sig: float = k * step_sigma
+                sig: float = k * 0.5
                 p: float = base * (1.0 + daily_iv * sig)
                 if abs(sig) < 1e-9:
                     levels.append((p, "±0(前終)"))
@@ -9482,11 +9475,12 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             self._run_sim_analysis()
 
     def _on_update_timer(self) -> None:
-        """Periodic refresh for real-time updates in simulation mode."""
+        """Periodic refresh for real-time updates."""
         if not self.isVisible():
             self._update_timer.stop()       # 開いたときに showEvent が始め直す
             return
         if self.mode_combo.currentIndex() != 1:
+            self._run_portfolio_analysis()
             return
         if not self.sim_positions:
             return
@@ -11029,10 +11023,14 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         sim_price: float,
         ref_price: float,
         time_change: float,
-        iv_per_1000: float,
+        iv_per_1000: list[float],
+        iv_shift: list[float],
     ) -> tuple[float, float, float, float, dict[int, float]]:
-        """Calculate P&L for simulation positions using live OptionData."""
-        iv_adj: float = iv_per_1000 / 100.0 * ((sim_price - ref_price) / 1000.0)
+        """Calculate P&L for simulation positions using live OptionData.
+
+        iv_per_1000 は行ごとの、先物 +1000円あたりのIV変化（%）。
+        iv_shift は行ごとの、先物の値段によらないIV変化（%）。"""
+        move: float = (sim_price - ref_price) / 1000.0
         pricing_model = self._get_pricing_model()
 
         total_now: float = 0.0
@@ -11085,7 +11083,9 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 total_day_same += (p_day - base) * lots * size
 
                 # Scenario 3: +N days, IV adjusted
-                new_iv: float = max(iv + iv_adj, 0.01)
+                new_iv: float = max(
+                    iv + (iv_shift[i] + iv_per_1000[i] * move) / 100.0, 0.01
+                )
                 p_adj: float = pricing_model.calculate_price(
                     new_underlying, strike, rate, new_t, new_iv, cp
                 )
@@ -11210,17 +11210,14 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 break
 
         if not ref_price:
-            QtWidgets.QMessageBox.warning(
-                self, "エラー",
-                "原資産の価格データがありません",
-                QtWidgets.QMessageBox.Ok
-            )
+            # 自動で更新するので、知らせの窓は出さない
+            self.payoff_views["pnl"].title.setText("損益    原資産の価格データがありません")
             return
 
         # Read parameters
         price_range: int = self.price_range_spin.value()
-        step_sigma: float = self._step_sigma()
-        days: int = self.days_spin.value()
+        days: float = self._horizon_days()
+        period: str = self._period_text()
         iv_per_1000: float = self.iv_sensitivity_spin.value()
         time_change: float = days / ANNUAL_DAYS
         show_legs: bool = self.show_legs_check.isChecked()
@@ -11282,7 +11279,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
 
         # Step-level values for the results table (descending price grid)
         price_levels: list[tuple[float, str]] = self._build_price_levels(
-            ref_price, None, None, price_range, step_sigma,
+            ref_price, None, None, price_range,
         )
 
         # Base Greeks at ref_price for Taylor decomposition (contributions)
@@ -11335,11 +11332,11 @@ class PayoffDiagramChart(QtWidgets.QWidget):
 
         self._update_chart(
             prices_fine, pnl_now_arr, pnl_day_same_arr, pnl_day_adj_arr,
-            pnl_expiry_arr, leg_pnl_arrs, leg_labels, ref_price, days,
+            pnl_expiry_arr, leg_pnl_arrs, leg_labels, ref_price, period,
             show_legs, greeks_str,
         )
-        self._update_greeks_charts(prices_fine, greeks_data, ref_price, days)
-        self._update_table(table_data, days)
+        self._update_greeks_charts(prices_fine, greeks_data, ref_price, period)
+        self._update_table(table_data, period)
 
     # ------------------------------------------------------------------
     #  Simulation mode
@@ -11364,8 +11361,8 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             return
 
         price_range: int = self.price_range_spin.value()
-        step_sigma: float = self._step_sigma()
-        days: int = self.days_spin.value()
+        days: float = self._horizon_days()
+        period: str = self._period_text()
         time_change: float = days / ANNUAL_DAYS
         show_legs: bool = self.show_legs_check.isChecked()
 
@@ -11380,14 +11377,11 @@ class PayoffDiagramChart(QtWidgets.QWidget):
 
         # IV感応度 input = %IV per +0.5σ futures move → convert to the internal
         # %/1000pt used by the P&L engine.
-        iv_sens: float = self.iv_sensitivity_spin.value()
-        if tbl_base and tbl_div:
-            price_per_half_sigma: float = 0.5 * tbl_div * tbl_base
-            iv_per_1000: float = (
-                iv_sens * 1000.0 / price_per_half_sigma if price_per_half_sigma else 0.0
-            )
-        else:
-            iv_per_1000 = iv_sens
+        # 前日終値やATM IVが無いときは、入力をそのまま +1000円あたりとみなす。
+        half_sigma: float = 0.5 * tbl_div * tbl_base if tbl_base and tbl_div else 1000.0
+        # 行ごとの +1000円あたりのIV変化（自動なら行ごとに違い、手入力なら全部同じ）
+        no_iv: list[float] = [0.0] * len(positions)
+        iv_per_1000: list[float] = self._row_iv_per_1000(positions, ref_price, half_sigma)
 
         # Total fees (千円) for enabled/open positions, subtracted from every P&L
         # curve & table row so they match the sim table's top 合計損益 (net of
@@ -11449,7 +11443,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         for sim_price in prices_fine:
             sp: float = float(sim_price)
             now, day_same, day_adj, expiry, legs = self._calculate_sim_pnl_at_price(
-                positions, sp, ref_price, time_change, iv_per_1000,
+                positions, sp, ref_price, time_change, iv_per_1000, no_iv,
             )
             pnl_now_arr.append(now - total_fee_k)
             pnl_day_same_arr.append(day_same - total_fee_k)
@@ -11468,31 +11462,36 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 greeks_data[gk]["day_adj"].append(g_da[gk])
 
         # Result-table price rows: σ grid anchored at 前日終値, within
-        # [ref ± 価格範囲], stepped by ステップ(σ), descending, incl. 現在/前終.
+        # [ref ± 価格範囲], stepped by 0.5σ, descending, incl. 現在/前終.
         price_levels: list[tuple[float, str]] = self._build_price_levels(
-            ref_price, tbl_base, tbl_div, price_range, step_sigma,
+            ref_price, tbl_base, tbl_div, price_range,
         )
 
         # Base Greeks at ref_price for Taylor decomposition (contributions)
         base_g, _, _ = self._calculate_sim_greeks_at_price(
-            positions, ref_price, ref_price, 0.0, 0.0,
+            positions, ref_price, ref_price, 0.0, no_iv,
         )
 
         # Entry PnL (建値差金): gain/loss from entry prices at current underlying
         entry_pnl, _, _, _, _ = self._calculate_sim_pnl_at_price(
-            positions, ref_price, ref_price, 0.0, 0.0,
+            positions, ref_price, ref_price, 0.0, no_iv, no_iv,
         )
+
+        # 表の「IV変化」は平均（ベガの大きさで重み付け）、ベガの寄与は行ごとの合計
+        vegas: list[float] = self._row_vegas(positions, ref_price)
+        avg_iv_per_1000: float = self._vega_average(iv_per_1000, vegas)
+        vega_iv_per_1000: float = sum(v * k for v, k in zip(vegas, iv_per_1000))
 
         table_data: list[dict] = []
         for sp, iv_level in price_levels:
             now, day_same, day_adj, expiry, _ = self._calculate_sim_pnl_at_price(
-                positions, sp, ref_price, time_change, iv_per_1000,
+                positions, sp, ref_price, time_change, iv_per_1000, no_iv,
             )
-            iv_change_pct: float = iv_per_1000 * ((sp - ref_price) / 1000.0)
+            iv_change_pct: float = avg_iv_per_1000 * ((sp - ref_price) / 1000.0)
 
             # Greek values at sim_price (current time, current IV)
             g_at_p, _, _ = self._calculate_sim_greeks_at_price(
-                positions, sp, ref_price, 0.0, 0.0,
+                positions, sp, ref_price, 0.0, no_iv,
             )
 
             # Taylor contributions around ref state
@@ -11500,7 +11499,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             delta_contrib: float = base_g["delta"] * ds
             gamma_contrib: float = 0.5 * base_g["gamma"] * ds * ds
             theta_contrib: float = base_g["theta"] * days
-            vega_contrib: float = base_g["vega"] * iv_change_pct
+            vega_contrib: float = vega_iv_per_1000 * (ds / 1000.0)
 
             table_data.append({
                 "price": sp,
@@ -11524,6 +11523,31 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 "theta_contrib": theta_contrib,
                 "vega_contrib": vega_contrib,
             })
+
+        # 自動のときに足す曲線（名前, 損益, 色）と、先物が今の値段のままのときの損益
+        extra_curves: list[tuple[str, list[float], str]] = []
+        at_ref: list[str] = []
+
+        def add_case(name: str, color: str, shift: list[float]) -> None:
+            def pnl(price: float) -> float:
+                return self._calculate_sim_pnl_at_price(
+                    positions, price, ref_price, time_change, iv_per_1000, shift,
+                )[2] - total_fee_k
+
+            at_ref.append(f"{name} {pnl(ref_price):+.1f}")
+            if color:
+                extra_curves.append((name, [pnl(float(price)) for price in prices_fine], color))
+
+        if self._iv_auto_rows:
+            # 全部の行のIVが、普段の変動幅の下限・上限まで動いた場合
+            ranges: list[tuple[float, float]] | None = self._row_iv_ranges(
+                positions, vegas, self.horizon_combo.currentData()
+            )
+            if ranges:
+                add_case("IV低下", "#40C4FF", [low for low, _high in ranges])
+                add_case("IV変動", "", no_iv)
+                add_case("IV上昇", "#FF5252", [high for _low, high in ranges])
+            self._show_iv_auto_label(positions, half_sigma, period, at_ref)
 
         # Greeks summary for simulation
         greeks_str = self._calc_sim_greeks_str(positions, ref_price)
@@ -11610,19 +11634,19 @@ class PayoffDiagramChart(QtWidgets.QWidget):
 
         self._update_chart(
             prices_fine, pnl_now_arr, pnl_day_same_arr, pnl_day_adj_arr,
-            pnl_expiry_arr, leg_pnl_arrs, leg_labels, ref_price, days,
+            pnl_expiry_arr, leg_pnl_arrs, leg_labels, ref_price, period,
             show_legs, greeks_str, futures_entries=futures_entries,
             fut_diff=sum_fut_diff, iv_diff=sum_iv_diff,
             current_pnl_value=current_total_pnl,
-            base_price=base_price, daily_iv=daily_iv,
+            base_price=base_price, daily_iv=daily_iv, extra_curves=extra_curves,
         )
         self._update_greeks_charts(
-            prices_fine, greeks_data, ref_price, days,
+            prices_fine, greeks_data, ref_price, period,
             is_sim=True, futures_entries=futures_entries,
             fut_diff=sum_fut_diff, iv_diff=sum_iv_diff,
             base_price=base_price, daily_iv=daily_iv,
         )
-        self._update_table(table_data, days, is_sim=True)
+        self._update_table(table_data, period, is_sim=True)
 
     def _load_prev_day_close(self, futures_symbol: str) -> float | None:
         """Previous day's futures close (pre_close of the latest minute bar)."""
@@ -11701,129 +11725,264 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             return None
         return (sxy / sxx) * 1000.0
 
-    def _estimate_iv_per_half_sigma(
-        self, chain_symbol: str, days: int, delta_type: str,
-        base: float | None, daily_iv: float | None,
-    ) -> float | None:
-        """Regress intraday IV level(%) on futures price level over the last N
-        days for the chosen delta type, and return %IV change per +0.5σ move.
+    # 自動のIV感応度: 参照日数の既定と、回帰に要る1時間差の最低の数
+    IV_AUTO_DAYS: int = 3
+    IV_AUTO_MIN_SAMPLES: int = 30
+    # 変動幅を過去の記録から直接求める時間。これより先は√時間で広げる。
+    # 過去の分布の端は、その後の値では超えやすい（10〜90%点の幅には6〜7割しか
+    # 収まらない）ので、5〜95%点を使う。2026年9〜12月の記録で、1時間〜5日後の
+    # どれでも実際に約8割が収まった。
+    IV_RANGE_DAYS: int = 20     # 変動幅に使う日数の下限（3日だと8時間以上で7割しか収まらない）
+    IV_RANGE_HOURS: tuple[int, ...] = (1, 2, 4, 8)
+    IV_RANGE_PERCENTILES: tuple[int, int] = (5, 95)
 
-        Uses the ATM / eris Δ0.1 IV recorded on the futures minute bars — the
-        same series as 株価チャット's iv_item. delta_type ∈
-        {Put Δ0.10, ATM (Δ0.50), Call Δ0.10, 全デルタ}.
-        """
-        symbol: str = chain_symbol.split(".")[0]     # e.g. nk-2609
+    def _estimate_iv_betas(
+        self, options: list[OptionData], days: int
+    ) -> tuple[dict[str, float | None], dict[str, dict[int, tuple[float, float]]]]:
+        """オプションごとに、先物が1円動いたときのIV変化（%）と、先物の動きを
+        除いたIVの変動幅（%）を推定する。データ不足の銘柄は None と空。
+
+        持っているのは決まった行使価格なので、その行使価格のIVを使う。「いま
+        Δ0.1 の行使価格のIV」を使うと、先物が動くたびに行使価格が入れ替わり、
+        カーブの傾きのぶんまで変化に数えてしまう（プットで特に大きくずれる）。
+        水準どうしではなく1時間の差で回帰し、日がたってIVが下がるぶんを除く。"""
         now: datetime = datetime.now(DB_TZ)
-        start: datetime = now - timedelta(days=days)
-        bars: list[BarData] = get_database().load_bar_data(
-            symbol=symbol, exchange=Exchange.JPX,
-            interval=Interval.MINUTE, start=start, end=now,
-        )
-        if not bars:
-            return None
+        # 連休ぶん余分に読む。感応度は、データのある直近 days 日（と今日）だけを使う
+        start: datetime = now - timedelta(days=max(self.IV_RANGE_DAYS, days + 10))
+        betas: dict[str, float | None] = {}
+        ranges: dict[str, dict[int, tuple[float, float]]] = {}
 
-        fields_map: dict[str, list[str]] = {
-            "Put Δ0.10": ["eris_p_iv"],
-            "ATM (Δ0.50)": ["atm_iv"],
-            "Call Δ0.10": ["eris_c_iv"],
-            "全デルタ": ["eris_p_iv", "atm_iv", "eris_c_iv"],
+        groups: dict[str, list[OptionData]] = {}
+        for option in options:
+            groups.setdefault(option.chain.chain_symbol.split(".")[0], []).append(option)
+
+        for futures_symbol, group in groups.items():
+            # 15分足ごとの、最後の先物の値段
+            prices: dict[datetime, float] = {}
+            for bar in _load_futures_minutes(futures_symbol, start, now, ("close_price",)):
+                if bar.close_price:
+                    dt: datetime = bar.datetime.replace(tzinfo=None)
+                    prices[dt.replace(minute=dt.minute // 15 * 15, second=0)] = bar.close_price
+
+            dates: list = sorted({dt.date() for dt in prices})
+            recent: datetime | None = (
+                datetime.combine(dates[-(days + 1):][0], datetime.min.time()) if dates else None
+            )
+
+            symbols: list[str] = [option.symbol for option in group]
+            iv_rows, delta_rows = (
+                get_database().load_bar_values(
+                    symbols, field, Exchange.JPX, Interval.MINUTE15,
+                    _db_naive(start), _db_naive(now),
+                )
+                for field in ("iv", "delta")
+            )
+            # Δが記録されていない足は使わない
+            valid: set[tuple[str, datetime]] = {(s, dt) for s, dt, d in delta_rows if d}
+            ivs: dict[str, dict[datetime, float]] = {}
+            for symbol, dt, iv in iv_rows:
+                if iv and iv > 0 and (symbol, dt) in valid and dt in prices:
+                    ivs.setdefault(symbol, {})[dt] = iv * 100.0
+
+            for option in group:
+                series: dict[datetime, float] = ivs.get(option.symbol, {})
+
+                def changes(hours: int, since: datetime | None = None) -> tuple[np.ndarray, np.ndarray]:
+                    """hours 時間での、先物の値幅とIVの変化。"""
+                    lag: timedelta = timedelta(hours=hours)
+                    pairs: list[tuple[float, float]] = [
+                        (prices[dt + lag] - prices[dt], series[dt + lag] - iv)
+                        for dt, iv in series.items()
+                        if dt + lag in series and (since is None or dt >= since)
+                    ]
+                    return tuple(np.array(pairs).reshape(-1, 2).T)
+
+                move, change = changes(1, recent)
+                sxx: float = float((move * move).sum())
+                if len(move) < self.IV_AUTO_MIN_SAMPLES or not sxx:
+                    betas[option.vt_symbol] = None
+                    continue
+                beta: float = float((move * change).sum()) / sxx
+                betas[option.vt_symbol] = beta
+
+                spread: dict[int, tuple[float, float]] = {}
+                for hours in self.IV_RANGE_HOURS:
+                    move, change = changes(hours)
+                    if len(move) >= self.IV_AUTO_MIN_SAMPLES:
+                        low, high = np.percentile(change - beta * move, self.IV_RANGE_PERCENTILES)
+                        spread[hours] = (min(float(low), 0.0), max(float(high), 0.0))
+                ranges[option.vt_symbol] = spread
+        return betas, ranges
+
+    # 価格範囲・経過時間（時間）の既定値。変えたら版を上げる（保存値に一度だけ優先する）
+    DEFAULT_PRICE_RANGE: int = 3000
+    DEFAULT_HORIZON: int = 4
+    DEFAULTS_VER: int = 2
+    # 経過時間の選択肢（時間）
+    HORIZON_HOURS: tuple[int, ...] = (
+        1, 2, 4, 8, *(24 * days for days in (1, 2, 3, 4, 5, 6, 7, 10, 14, 21, 30))
+    )
+
+    @staticmethod
+    def _hours_text(hours: int) -> str:
+        return f"{hours}H" if hours < 24 else f"{hours // 24}D"
+
+    def _horizon_days(self) -> float:
+        """いまから何日後を計算するか（1日未満は小数）。"""
+        return self.horizon_combo.currentData() / 24
+
+    def _period_text(self) -> str:
+        """曲線と表の名前に付ける長さ（「4H」「1D」）。"""
+        return self._hours_text(self.horizon_combo.currentData())
+
+    @staticmethod
+    def _iv_row_text(option: OptionData, value: str) -> str:
+        kind: str = "C" if option.option_type > 0 else "P"
+        return f"{option.symbol.split('-')[1]} {kind}{option.strike_price:.0f} {value}"
+
+    def _set_iv_auto_text(self, text: str) -> None:
+        if self.iv_auto_label.text() != text:
+            self.iv_auto_label.setText(text)
+        self.iv_auto_label.show()
+
+    def _row_vegas(self, positions: list[dict], ref_price: float) -> list[float]:
+        """行ごとの、今のベガ。"""
+        return [
+            self._calculate_sim_greeks_at_price([pos], ref_price, ref_price, 0.0, [0.0])[0]["vega"]
+            for pos in positions
+        ]
+
+    @staticmethod
+    def _vega_average(values: list[float], vegas: list[float]) -> float:
+        """ベガの大きさで重み付けした平均（売りと買いを打ち消さない）。"""
+        total: float = sum(abs(v) for v in vegas)
+        if not total:
+            return 0.0
+        return sum(value * abs(v) for value, v in zip(values, vegas)) / total
+
+    def _row_iv_per_1000(
+        self, positions: list[dict], ref_price: float, half_sigma: float
+    ) -> list[float]:
+        """行ごとの、先物 +1000円あたりのIV変化（%）。half_sigma は +0.5σ の値幅（円）。"""
+        manual: float = self.iv_sensitivity_spin.value() * 1000.0 / half_sigma
+        if not self._iv_auto_rows:
+            return [manual] * len(positions)
+
+        options: list[OptionData | None] = [pos.get("option_data") for pos in positions]
+        # あとから足した行のぶんだけ推定する（読むのは銘柄ごとに1回）
+        missing: dict[str, OptionData] = {
+            o.vt_symbol: o for o in options if o and o.vt_symbol not in self._iv_betas
         }
-        fields: list[str] = fields_map.get(delta_type, ["atm_iv"])
+        if missing:
+            new_betas, new_ranges = self._estimate_iv_betas(
+                list(missing.values()), self.iv_auto_days_spin.value()
+            )
+            self._iv_betas.update(new_betas)
+            self._iv_ranges.update(new_ranges)
 
-        # OLS regression of IV LEVEL(%) on futures price LEVEL over the window —
-        # this captures the overall IV↔price co-movement you read off the chart
-        # (steeper than tiny per-minute deltas, which are dominated by noise and
-        # dilute the slope toward zero). For 全デルタ, average the per-series
-        # slopes (put/atm/call sit at different IV levels, so don't pool them).
-        slopes: list[float] = []
-        for field in fields:
-            pts: list[tuple[float, float]] = []
-            for bar in bars:
-                iv = getattr(bar, field, 0) or 0
-                price = bar.close_price
-                if iv > 0 and price:
-                    pts.append((price, iv * 100.0))
-            if len(pts) < 10:
-                continue
-            n: int = len(pts)
-            mx: float = sum(p for p, _ in pts) / n
-            my: float = sum(v for _, v in pts) / n
-            sxx: float = sum((p - mx) ** 2 for p, _ in pts)
-            sxy: float = sum((p - mx) * (v - my) for p, v in pts)
-            if sxx > 0:
-                slopes.append(sxy / sxx)             # %IV per futures point
-        if not slopes:
+        betas: list[float | None] = [
+            self._iv_betas[o.vt_symbol] if o else None for o in options
+        ]
+        known: list[tuple[float, float]] = [
+            (beta * 1000.0, vega)
+            for beta, vega in zip(betas, self._row_vegas(positions, ref_price))
+            if beta is not None
+        ]
+        if not known:
+            return [manual] * len(positions)
+
+        # データの足りない行には、ほかの行の平均を使う
+        average: float = self._vega_average([k for k, _v in known], [v for _k, v in known])
+        self.iv_sensitivity_spin.blockSignals(True)
+        self.iv_sensitivity_spin.setValue(average * half_sigma / 1000.0)
+        self.iv_sensitivity_spin.blockSignals(False)
+        return [average if beta is None else beta * 1000.0 for beta in betas]
+
+    def _iv_range(self, vt_symbol: str, hours: int) -> tuple[float, float] | None:
+        """hours 時間後までのIVの変動幅（下側, 上側）（%）。"""
+        spread: dict[int, tuple[float, float]] = self._iv_ranges.get(vt_symbol, {})
+        base: int = max((h for h in spread if h <= hours), default=0)
+        if not base:
             return None
-        slope_per_point: float = sum(slopes) / len(slopes)
-        if base and daily_iv:
-            return slope_per_point * (0.5 * daily_iv * base)   # per +0.5σ
-        return slope_per_point * 1000.0              # fallback (per 1000pt)
+        scale: float = (hours / base) ** 0.5
+        low, high = spread[base]
+        return low * scale, high * scale
+
+    def _row_iv_ranges(
+        self, positions: list[dict], vegas: list[float], hours: int
+    ) -> list[tuple[float, float]] | None:
+        """行ごとのIVの変動幅。データの足りない行には、ほかの行の平均を使う。"""
+        ranges: list[tuple[float, float] | None] = [
+            self._iv_range(pos["option_data"].vt_symbol, hours) if pos.get("option_data") else None
+            for pos in positions
+        ]
+        known: list[tuple[tuple[float, float], float]] = [
+            (item, vega) for item, vega in zip(ranges, vegas) if item
+        ]
+        if not known:
+            return None
+        weights: list[float] = [vega for _item, vega in known]
+        low: float = self._vega_average([item[0] for item, _v in known], weights)
+        high: float = self._vega_average([item[1] for item, _v in known], weights)
+        return [item or (low, high) for item in ranges]
+
+    def _show_iv_auto_label(
+        self, positions: list[dict], half_sigma: float, period: str, at_ref: list[str]
+    ) -> None:
+        """自動で使っている行ごとの値（+0.5σ あたりの%）と変動幅、先物が今の
+        値段のままのときの損益を出す。"""
+        texts: dict[str, str] = {}
+        for pos in positions:
+            option: OptionData | None = pos.get("option_data")
+            if option is None:
+                continue
+            beta: float | None = self._iv_betas.get(option.vt_symbol)
+            value: str = "データ不足" if beta is None else f"{beta * half_sigma:+.2f}"
+            spread: tuple[float, float] | None = self._iv_range(
+                option.vt_symbol, self.horizon_combo.currentData()
+            )
+            if spread:
+                value += f"（{spread[0]:+.1f}〜{spread[1]:+.1f}）"
+            texts[option.vt_symbol] = self._iv_row_text(option, value)
+        parts: list[str] = list(texts.values())
+        if at_ref:
+            parts.append(f"{period}後の損益（千円） " + " / ".join(at_ref))
+        self._set_iv_auto_text("　".join(parts))
+
+    def _stop_iv_auto(self, *_args) -> None:
+        """行ごとの自動をやめ、IV感応度の欄の値を全部の行に使う。"""
+        self._iv_auto_rows = False
+        self.iv_auto_label.hide()
 
     def _auto_iv_sensitivity(self) -> None:
-        """Estimate IV感応度 (%IV/+0.5σ) from recent intraday IV, for the chosen
-        参照日数 and Δ種別, and fill the spinbox."""
-        positions: list[dict] = self.sim_positions
-        chain_symbol: str = ""
-        if positions:
-            chain_symbol = positions[0]["chain_symbol"]
-        else:
-            chain_symbol = self.sim_month_combo.currentData() or ""
-        if not chain_symbol:
+        """出しているオプションの行ごとに、IV感応度を推定し直す。"""
+        options: dict[str, OptionData] = {
+            pos["option_data"].vt_symbol: pos["option_data"]
+            for pos in self._get_sim_positions() if pos.get("option_data")
+        }
+        if not options:
             QtWidgets.QMessageBox.warning(
-                self, "自動計算", "対象の限月がありません（ポジションを追加してください）",
+                self, "自動計算",
+                "オプションの行がありません（ポジションを追加し、チェックを入れてください）",
                 QtWidgets.QMessageBox.Ok,
             )
             return
 
-        days: int = self.iv_auto_days_spin.value()
-        delta_type: str = self.iv_auto_delta_combo.currentText()
-        base = self._load_prev_day_close(chain_symbol.split(".")[0])
-        chain = self.option_engine.get_portfolio(self.portfolio_name).chains.get(chain_symbol)
-        div = chain.atm_impv / (252 ** 0.5) if chain and chain.atm_impv else None
-
-        est: float | None = self._estimate_iv_per_half_sigma(
-            chain_symbol, days, delta_type, base, div
+        betas, ranges = self._estimate_iv_betas(
+            list(options.values()), self.iv_auto_days_spin.value()
         )
-        if est is None:
+        if all(beta is None for beta in betas.values()):
             QtWidgets.QMessageBox.warning(
                 self, "自動計算",
                 "IV感応度を推定できるデータが不足しています。\n"
-                "（先物分足のIV記録が参照日数内に十分あるか確認してください）",
+                "（オプションの15分足のIVが、参照日数内に十分あるか確認してください）",
                 QtWidgets.QMessageBox.Ok,
             )
             return
 
-        # Clamp into the spinbox range and apply.
-        lo: float = self.iv_sensitivity_spin.minimum()
-        hi: float = self.iv_sensitivity_spin.maximum()
-        self.iv_sensitivity_spin.setValue(max(lo, min(hi, est)))
-        self._run_sim_analysis()
-
-    def _reset_iv_sensitivity(self) -> None:
-        """Set IV感応度 to a simple baseline: the 0.5σ ATM IV変動値 / +0.5σ,
-        i.e. 0.5 × 現在の日次ATM IV(%) = 0.5 × (現在ATM IV年率 ÷ √252) × 100.
-        This equals 株価チャット iv_item's ATM 0.5σ band (≈0.9%/+0.5σ)."""
-        positions: list[dict] = self.sim_positions
-        chain_symbol: str = (
-            positions[0]["chain_symbol"] if positions
-            else (self.sim_month_combo.currentData() or "")
-        )
-        chain = (
-            self.option_engine.get_portfolio(self.portfolio_name).chains.get(chain_symbol)
-            if chain_symbol else None
-        )
-        if not chain or not chain.atm_impv:
-            QtWidgets.QMessageBox.warning(
-                self, "ATM既定", "現在のATM IVが取得できません（限月・データを確認してください）",
-                QtWidgets.QMessageBox.Ok,
-            )
-            return
-        # 0.5σ ATM IV変動値 = 0.5 × 日次ATM IV(%) = 0.5 × (年率ATM IV ÷ √252) × 100.
-        # Matches 株価チャット iv_item's ATM 0.5σ band.
-        value: float = chain.atm_impv / (252 ** 0.5) * 100.0 * 0.5
-        lo: float = self.iv_sensitivity_spin.minimum()
-        hi: float = self.iv_sensitivity_spin.maximum()
-        self.iv_sensitivity_spin.setValue(max(lo, min(hi, value)))
+        self._iv_betas = betas
+        self._iv_ranges = ranges
+        self._iv_auto_rows = True
         self._run_sim_analysis()
 
     @staticmethod
@@ -11895,7 +12054,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         leg_pnl_arrs: dict,
         leg_labels: dict,
         current_price: float,
-        days: int,
+        period: str,
         show_legs: bool,
         greeks_str: str = "",
         futures_entries: list[tuple[float, int]] | None = None,
@@ -11904,6 +12063,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         current_pnl_value: float | None = None,
         base_price: float | None = None,
         daily_iv: float | None = None,
+        extra_curves: list[tuple[str, list[float], str]] | None = None,
     ) -> None:
         view: PayoffPgView = self.payoff_views["pnl"]
         layer: PayoffLayer = view.panel.layer
@@ -11922,7 +12082,10 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                     prices, pnls, color=color, linewidth=1, alpha=0.6, label=label,
                 )
 
-        self._draw_payoff_curves(layer, prices, pnl_now, pnl_day_same, pnl_day_adj, days)
+        for label, pnls, color in extra_curves or []:
+            layer.plot(prices, pnls, color=color, linewidth=1.8, linestyle="--", label=label)
+
+        self._draw_payoff_curves(layer, prices, pnl_now, pnl_day_same, pnl_day_adj, period)
         if self.show_expiry_check.isChecked():
             layer.plot(
                 prices, pnl_expiry, color="#808080", linewidth=1,
@@ -11995,11 +12158,11 @@ class PayoffDiagramChart(QtWidgets.QWidget):
 
     @staticmethod
     def _draw_payoff_curves(
-        layer: PayoffLayer, prices, now, day_same, day_adj, days: int
+        layer: PayoffLayer, prices, now, day_same, day_adj, period: str
     ) -> None:
         layer.plot(prices, now, color="#ffffff", linewidth=2.5, label="現在")
-        layer.plot(prices, day_same, color="#00BFFF", linewidth=2, label=f"+{days}日(同IV)")
-        layer.plot(prices, day_adj, color="#FFD700", linewidth=2, label=f"+{days}日(IV変動)")
+        layer.plot(prices, day_same, color="#00BFFF", linewidth=2, label=f"+{period}(同IV)")
+        layer.plot(prices, day_adj, color="#FFD700", linewidth=2, label=f"+{period}(IV変動)")
 
     @staticmethod
     def _draw_payoff_prices(
@@ -12060,16 +12223,16 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         sim_price: float,
         ref_price: float,
         time_change: float,
-        iv_per_1000: float,
+        iv_per_1000: list[float],
     ) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
         """Calculate aggregate Greeks at a simulated price using live OptionData."""
-        iv_adj: float = iv_per_1000 / 100.0 * ((sim_price - ref_price) / 1000.0)
+        move: float = (sim_price - ref_price) / 1000.0
         pricing_model = self._get_pricing_model()
         g_now: dict[str, float] = {"delta": 0.0, "gamma": 0.0, "theta": 0.0, "vega": 0.0}
         g_day_same: dict[str, float] = {"delta": 0.0, "gamma": 0.0, "theta": 0.0, "vega": 0.0}
         g_day_adj: dict[str, float] = {"delta": 0.0, "gamma": 0.0, "theta": 0.0, "vega": 0.0}
 
-        for pos in positions:
+        for i, pos in enumerate(positions):
             lots: int = pos["lots"]
             size: int = pos["size"]
 
@@ -12092,7 +12255,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 adj: float = opt.underlying_adjustment
                 new_underlying: float = sim_price + adj
                 new_t: float = max(tte - time_change, 1e-6)
-                new_iv: float = max(iv + iv_adj, 0.01)
+                new_iv: float = max(iv + iv_per_1000[i] / 100.0 * move, 0.01)
 
                 # Current time, current IV - use same model as T型报价
                 _, delta, gamma, theta, vega = pricing_model.calculate_greeks(
@@ -12200,7 +12363,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         prices: np.ndarray,
         greeks_data: dict[str, dict[str, list[float]]],
         current_price: float,
-        days: int,
+        period: str,
         is_sim: bool = False,
         futures_entries: list[tuple[float, int]] | None = None,
         fut_diff: float | None = None,
@@ -12253,7 +12416,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 [v * conv[key] for v in greeks_data[key][name]]
                 for name in ("now", "day_same", "day_adj")
             )
-            self._draw_payoff_curves(layer, prices, now, day_same, day_adj, days)
+            self._draw_payoff_curves(layer, prices, now, day_same, day_adj, period)
             self._draw_payoff_prices(view, prices, current_price, base_price, daily_iv, False)
             self._draw_futures_entries(layer, futures_entries)
 
@@ -12276,7 +12439,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
     # ------------------------------------------------------------------
     #  Results table
     # ------------------------------------------------------------------
-    def _update_table(self, table_data: list[dict], days: int, is_sim: bool = False) -> None:
+    def _update_table(self, table_data: list[dict], period: str, is_sim: bool = False) -> None:
         if is_sim:
             greek_headers = ["Δ", "Γ", "Θ(/day)", "V(/1%)", "IV値(%)"]
             contrib_headers = ["建値差金", "Δ寄与", "Γ寄与", "Θ寄与", "V寄与"]
@@ -12289,7 +12452,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         fee_headers: list[str] = ["手数料", "取引手数料"] if is_sim else []
         headers: list[str] = [
             "原資産価格", *front_headers, "IV変動(%)",
-            "現在P&L", f"+{days}日(同IV)", f"+{days}日(IV変動)", "満期P&L", *fee_headers,
+            "現在P&L", f"+{period}(同IV)", f"+{period}(IV変動)", "満期P&L", *fee_headers,
             *greek_headers,
             *contrib_headers,
         ]
@@ -12323,8 +12486,16 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             cells.append((f"{data['theta_contrib']:.1f}", True))
             cells.append((f"{data['vega_contrib']:.1f}", True))
 
+            # 先物が今の値段のままの行（先物差 0）を目立たせる
+            is_current: bool = is_sim and abs(data.get("fut_diff", 0)) < 0.5
+
             for col, (val, coloured) in enumerate(cells):
                 item: QtWidgets.QTableWidgetItem = QtWidgets.QTableWidgetItem(val)
+                if is_current:
+                    item.setBackground(QtGui.QColor(255, 193, 7, 90))
+                    font: QtGui.QFont = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
                 item.setTextAlignment(
                     QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter
                 )
