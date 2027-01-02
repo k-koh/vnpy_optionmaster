@@ -241,6 +241,10 @@ class ElectronicEyeMonitor(QtWidgets.QTableWidget):
 
         self.cells: dict[str, dict] = {}
 
+        # 閉じている間に来た、銘柄ごとの最後のティックと定价。開いたときに書く
+        self._pending_ticks: dict[str, TickData] = {}
+        self._pending_pricing: dict[str, Event] = {}
+
         self.init_ui()
         self.register_event()
         self.load_setting()
@@ -423,7 +427,24 @@ class ElectronicEyeMonitor(QtWidgets.QTableWidget):
     def process_tick_event(self, event: Event) -> None:
         """"""
         tick: TickData = event.data
-        self.update_tick(tick)
+        if self.isVisible():
+            self.update_tick(tick)
+        elif tick.vt_symbol in self.cells:
+            self._pending_ticks[tick.vt_symbol] = tick
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        """"""
+        super().showEvent(event)
+        self.write_pending()
+
+    def write_pending(self) -> None:
+        """閉じている間にたまったぶんを書く。"""
+        ticks, self._pending_ticks = self._pending_ticks, {}
+        pricing, self._pending_pricing = self._pending_pricing, {}
+        for tick in ticks.values():
+            self.update_tick(tick)
+        for event in pricing.values():
+            self.update_pricing(event)
 
     def update_tick(self, tick: TickData) -> None:
         """"""
@@ -452,6 +473,13 @@ class ElectronicEyeMonitor(QtWidgets.QTableWidget):
         cells["trading_active"].update_status(algo.trading_active)
 
     def process_pricing_event(self, event: Event) -> None:
+        """"""
+        if self.isVisible():
+            self.update_pricing(event)
+        else:
+            self._pending_pricing[event.data.vt_symbol] = event
+
+    def update_pricing(self, event: Event) -> None:
         """"""
         algo: ElectronicEyeAlgo = event.data
         cells: dict = self.cells[algo.vt_symbol]
@@ -626,6 +654,7 @@ class ElectronicEyeManager(QtWidgets.QWidget):
     def show(self) -> None:
         """"""
         self.algo_engine.init_engine(self.portfolio_name)
+        self.algo_monitor.write_pending()       # 列の幅は今の値で決める
         self.algo_monitor.resizeColumnsToContents()
         super().showMaximized()
 
@@ -855,7 +884,17 @@ class PricingVolatilityManager(QtWidgets.QWidget):
 
         self.event_engine.register(EVENT_TIMER, self.signal_timer.emit)
 
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        """閉じている間は書かないので、開いたらすぐに書く。"""
+        super().showEvent(event)
+        self.update_impv()
+
     def process_timer_event(self, event: Event) -> None:
+        """"""
+        if self.isVisible():
+            self.update_impv()
+
+    def update_impv(self) -> None:
         """"""
         for chain_symbol in self.chain_symbols:
             self.update_chain_impv(chain_symbol)

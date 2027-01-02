@@ -219,6 +219,9 @@ class OptionManager(QtWidgets.QWidget):
             self.iv_timeseries_chart.close()
             self.entry_signal_chart.close()
             self.point_figure_chart.close()
+            # 閉じるときに窓の大きさなども保存するので、開いているときだけ
+            if self.payoff_chart.isVisible():
+                self.payoff_chart.close()
             self.eye_manager.close()
             self.pricing_manager.close()
             self.risk_widget.close()

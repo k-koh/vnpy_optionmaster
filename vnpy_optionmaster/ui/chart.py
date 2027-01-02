@@ -1,7 +1,6 @@
 from datetime import datetime, timedelta
 from collections import Counter, deque
 from types import SimpleNamespace
-from time import monotonic
 import bisect
 import copy
 import os
@@ -20,9 +19,16 @@ from vnpy.trader.utility import (
     bar_time_text, jpx_market_open, jpx_session_key, load_json, save_json,
 )
 
+from .entry_pg import EntryPgView
+from .iv_hist_pg import IvHistPgView
+from .iv_series_pg import IvSeriesPgView, IvTag
+from .panel_pg import PgPanel
+from .payoff_pg import PayoffLayer, PayoffPgView
+from .point_pg import PointLayer, PointPgView
 from ..base import PortfolioData, OptionData, PreviousDayOptionData, ChainData, UnderlyingData
 from ..engine import OptionEngine, Event, EventEngine
 from ..time import ANNUAL_DAYS
+from ..vi_fix import front_month
 
 
 import numpy as np
@@ -32,22 +38,10 @@ import matplotlib.pyplot as plt             # noqa
 from scipy.special import ndtr               # noqa
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas  # noqa
 from matplotlib.figure import Figure        # noqa
-from matplotlib.transforms import Bbox, offset_copy  # noqa
-from matplotlib.patches import Patch, Rectangle        # noqa
-from matplotlib.lines import Line2D                   # noqa
-from matplotlib.patheffects import withStroke         # noqa
-from matplotlib.collections import (                   # noqa
-    LineCollection, PolyCollection, EllipseCollection,
-)
-from matplotlib.colors import to_rgba                 # noqa
-from matplotlib.transforms import blended_transform_factory  # noqa
-import matplotlib.ticker                   # noqa
 from mpl_toolkits.mplot3d import Axes3D     # noqa
 from pylab import mpl                       # noqa
 
 plt.style.use("dark_background")
-# Candle pen width, matching vnpy.chart.base.PEN_WIDTH used by CandleItem.
-PEN_WIDTH_PX: float = 1.0
 mpl.rcParams['font.sans-serif'] = ['Microsoft YaHei']   # set font for Chinese
 mpl.rcParams['axes.unicode_minus'] = False
 
@@ -461,6 +455,11 @@ class OptionVolatilityChart(QtWidgets.QWidget):
         # only the checked 限月 in them.
         self._legend_entries: dict[str, list[tuple]] = {}
 
+        # 数字（TextItem）の使い回し。{パネル: 作った順の TextItem} と、今回使った数
+        self._label_pools: dict = {}
+        self._label_used: dict = {}
+        self._legend_key: tuple | None = None       # いまの凡例の中身
+
         self.underlying_line_positions: list[float] = [0.4, 0.3, 0.6, 0.2, 0.7, 0.1, 0.8, 0.9, 0.15]
 
         self.colors: list = [
@@ -698,8 +697,51 @@ class OptionVolatilityChart(QtWidgets.QWidget):
             return
         self.timer_trigger = 0
 
+        # 窓を閉じている間は描かない（開いたときに showEvent で描く）
+        if not self.isVisible():
+            return
+
         self.update_curve_data()
         self.update_curve_visible() # Ensure visibility is updated for newly created items
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        """閉じている間は更新を止めているので、開いたらすぐに描く。"""
+        super().showEvent(event)
+        self.update_curve_data()
+        self.update_curve_visible()
+
+    def _put_label(
+        self, plot, text: str, color: tuple, anchor: tuple, font: QtGui.QFont,
+        x: float, y: float, shown: bool, zorder: float = 0,
+    ) -> pg.TextItem:
+        """数字を1つ置く。前の更新で作ったものを順に使い、変わった所だけ直す。
+
+        TextItem は作るのも消すのも重いので、毎回の作り直しはしない。余ったものは
+        update_curve_data の最後で隠す。"""
+        pool: list = self._label_pools.setdefault(plot, [])
+        index: int = self._label_used.get(plot, 0)
+        self._label_used[plot] = index + 1
+        style: tuple = (color, anchor, zorder)
+        if index == len(pool):
+            item = pg.TextItem(text=text, color=color, anchor=anchor)
+            item.setFont(font)
+            item.setZValue(zorder)
+            plot.addItem(item)
+            pool.append(item)
+        else:
+            item = pool[index]
+            if item.label_style != style:
+                item.setColor(color)
+                item.setAnchor(anchor)
+                item.setZValue(zorder)
+            if item.label_font != font:
+                item.setFont(font)
+            if item.label_text != text:
+                item.setText(text)
+        item.label_style, item.label_font, item.label_text = style, font, text
+        item.setPos(x, y)
+        item.setVisible(shown)
+        return item
 
     def volume_mode(self) -> str:
         """中段パネルに何を出すか（"volume" / "oi" / "oi_d1" / "oi_w1"）。"""
@@ -1281,6 +1323,14 @@ class OptionVolatilityChart(QtWidgets.QWidget):
         unchecked 限月 left a column of ⊘ icons behind; clearing and re-adding
         is the way to make a row actually disappear.
         """
+        key: tuple = (
+            self.volume_mode(),
+            tuple(name for name in sorted(self._legend_entries) if self._chain_shown(name)),
+        )
+        if key == self._legend_key:
+            return
+        self._legend_key = key
+
         for plot in (self.impv_chart, self.volume_chart, self.iv_diff_chart):
             legend = getattr(plot, "legend", None)
             if legend is not None:
@@ -1321,6 +1371,7 @@ class OptionVolatilityChart(QtWidgets.QWidget):
         oi_max: float = 0.0
         oi_min: float = 0.0
         self._volume_bar_hits = []
+        self._label_used = {}
 
         # First, calculate max values from selected chains for text label offsetting
         for chain in portfolio.chains.values():
@@ -1462,18 +1513,9 @@ class OptionVolatilityChart(QtWidgets.QWidget):
         for chain in portfolio.chains.values():
             label_chain_shown = self._chain_shown(chain.chain_symbol)
             text_offset_scale = text_offset_scale - 1.0/15.0
-            # Clear previous text items for IV diff chart
-            for text_item in self.iv_diff_pos_text_items[chain.chain_symbol]:
-                self.iv_diff_chart.removeItem(text_item)
+            # 数字は _put_label が使い回すので、限月ごとの一覧だけ空にする
             self.iv_diff_pos_text_items[chain.chain_symbol].clear()
-
-            for text_item in self.iv_diff_neg_text_items[chain.chain_symbol]:
-                self.iv_diff_chart.removeItem(text_item)
             self.iv_diff_neg_text_items[chain.chain_symbol].clear()
-
-            # Clear previous text items for Volume chart
-            for text_item in self.total_volume_text_items[chain.chain_symbol]:
-                self.volume_chart.removeItem(text_item)
             self.total_volume_text_items[chain.chain_symbol].clear()
 
             # Get call data
@@ -1698,8 +1740,6 @@ class OptionVolatilityChart(QtWidgets.QWidget):
 
 
             # ---- one strike either side of the Δ0.1 put / call ----------
-            for text_item in self.eris_neighbor_labels[chain.chain_symbol]:
-                self.impv_chart.removeItem(text_item)
             self.eris_neighbor_labels[chain.chain_symbol].clear()
 
             # Borrow the font straight off the eris strike line's own label so
@@ -1740,21 +1780,18 @@ class OptionVolatilityChart(QtWidgets.QWidget):
                     opt = sorted_opts[j]
                     if not opt.mid_impv:
                         continue
-                    label_item = pg.TextItem(
-                        text=_neighbor_text(opt, tag),
-                        color=neighbor_color,
-                        anchor=(0.5, 1),        # sits just above the point
+                    label_item = self._put_label(
+                        self.impv_chart, _neighbor_text(opt, tag), neighbor_color,
+                        (0.5, 1),               # sits just above the point
+                        neighbor_font, opt.strike_price, opt.mid_impv * 100,
+                        label_chain_shown, 5,
                     )
-                    label_item.setFont(neighbor_font)
-                    label_item.setPos(opt.strike_price, opt.mid_impv * 100)
                     # 本来の位置＝その行使価格の点。重なりをほどくときは毎回
                     # ここへ戻してから測り直す（前回ずらした位置から積み上げ
                     # ると、呼ぶたびに上がっていく）。
                     label_item.base_data_pos = (
                         opt.strike_price, opt.mid_impv * 100
                     )
-                    label_item.setZValue(5)
-                    self.impv_chart.addItem(label_item)
                     self.eris_neighbor_labels[chain.chain_symbol].append(label_item)
 
             # Update ATM strike line
@@ -1874,14 +1911,11 @@ class OptionVolatilityChart(QtWidgets.QWidget):
                 for strike, volume in zip(sorted_volume_strikes, sorted_total_volumes):
                     if volume == 0:
                         continue
-                    text_item = pg.TextItem(
-                        text=f"{volume:.0f}",
-                        color=chain_color,
-                        anchor=(0.5, 0)
+                    text_item = self._put_label(
+                        self.volume_chart, f"{volume:.0f}", chain_color, (0.5, 0), font,
+                        strike, volume + volume_text_offset,    # Position with dynamic offset
+                        label_chain_shown,
                     )
-                    text_item.setFont(font)
-                    text_item.setPos(strike, volume + volume_text_offset) # Position with dynamic offset
-                    self.volume_chart.addItem(text_item)
                     self.total_volume_text_items[chain.chain_symbol].append(text_item)
             else:
                 # 建玉はコールとプットを合算せず、行使価格の右と左に並べる。
@@ -1931,17 +1965,14 @@ class OptionVolatilityChart(QtWidgets.QWidget):
                         if not value:
                             continue
                         above: bool = value >= 0
-                        text_item = pg.TextItem(
-                            text=f"{value:+,.0f}" if mode != "oi" else f"{value:,.0f}",
-                            color=chain_color,
-                            anchor=(0.5, 0 if above else 1),
-                        )
-                        text_item.setFont(font)
-                        text_item.setPos(
+                        text_item = self._put_label(
+                            self.volume_chart,
+                            f"{value:+,.0f}" if mode != "oi" else f"{value:,.0f}",
+                            chain_color, (0.5, 0 if above else 1), font,
                             strike + offset,
                             value + (oi_text_offset if above else -oi_text_offset),
+                            label_chain_shown,
                         )
-                        self.volume_chart.addItem(text_item)
                         self.total_volume_text_items[chain.chain_symbol].append(text_item)
 
             bar_width_diff = bar_width
@@ -2081,13 +2112,10 @@ class OptionVolatilityChart(QtWidgets.QWidget):
                             y: float = edge + gap + iv_label_row * step * (
                                 1 if anchor_y else -1
                             )
-                            item = pg.TextItem(
-                                text=text, color=color, anchor=(0.5, anchor_y)
+                            item = self._put_label(
+                                self.iv_diff_chart, text, color, (0.5, anchor_y), font,
+                                strike, y, label_chain_shown, 5,
                             )
-                            item.setFont(font)
-                            item.setPos(strike, y)
-                            item.setZValue(5)
-                            self.iv_diff_chart.addItem(item)
                             self.iv_diff_pos_text_items[chain.chain_symbol].append(item)
                             _note_label(y, anchor_y)
 
@@ -2097,30 +2125,24 @@ class OptionVolatilityChart(QtWidgets.QWidget):
             for strike, height in (
                 [] if self.decomp_check.isChecked() else zip(pos_strikes, pos_heights)
             ):
-                text_item = pg.TextItem(
-                    # 分解中の3行と同じ書式（符号つき・%なし）。色だけは棒と
-                    # 同じ限月の色のままにして、どの限月かを示す。
-                    text=f"{height:+.2f}",
-                    color=chain_color,
-                    anchor=(0.5, 1),    # 文字の下端を棒の先に = 棒の上に出る
+                # 分解中の3行と同じ書式（符号つき・%なし）。色だけは棒と
+                # 同じ限月の色のままにして、どの限月かを示す。
+                text_item = self._put_label(
+                    self.iv_diff_chart, f"{height:+.2f}", chain_color,
+                    (0.5, 1),    # 文字の下端を棒の先に = 棒の上に出る
+                    font, strike, height + iv_label_pad, label_chain_shown,
                 )
-                text_item.setFont(font)
-                text_item.setPos(strike, height + iv_label_pad)
-                self.iv_diff_chart.addItem(text_item)
                 self.iv_diff_pos_text_items[chain.chain_symbol].append(text_item)
                 _note_label(height + iv_label_pad, 1)
 
             for strike, height in (
                 [] if self.decomp_check.isChecked() else zip(neg_strikes, neg_heights)
             ):
-                text_item = pg.TextItem(
-                    text=f"{height:+.2f}",
-                    color=chain_color,
-                    anchor=(0.5, 0),    # 文字の上端を棒の先に = 棒の下に出る
+                text_item = self._put_label(
+                    self.iv_diff_chart, f"{height:+.2f}", chain_color,
+                    (0.5, 0),    # 文字の上端を棒の先に = 棒の下に出る
+                    font, strike, height - iv_label_pad, label_chain_shown,
                 )
-                text_item.setFont(font)
-                text_item.setPos(strike, height - iv_label_pad)
-                self.iv_diff_chart.addItem(text_item)
                 self.iv_diff_neg_text_items[chain.chain_symbol].append(text_item)
                 _note_label(height - iv_label_pad, 0)
 
@@ -2189,8 +2211,11 @@ class OptionVolatilityChart(QtWidgets.QWidget):
                 label.hide()
         self._place_iv_sigma_labels()
 
-        # 数字の重なりをほどくのは、縦軸が決まって描き終わってから。
-        self._layout_impv_labels()
+        # 余った数字を隠す。重なりをほどくのは、このあと必ず呼ぶ
+        # update_curve_visible の最後（縦軸と表示する限月が決まってから）。
+        for plot, pool in self._label_pools.items():
+            for item in pool[self._label_used.get(plot, 0):]:
+                item.hide()
 
     def _place_fut_sigma_tags(self, *_args) -> None:
         """先物σ縦線の値段の札を、IVカーブの下のX軸（目盛りの数字の列）に置く。
@@ -2693,307 +2718,6 @@ def _load_futures_minutes(
     return load(symbol, fields, Exchange.JPX, Interval.MINUTE, start, end)
 
 
-class _BlitCursor:
-    """カーソルだけを描き直す。図全体を描くとマウスが動くたびに約0.1秒かかる。
-
-    部品は animated=True で作っておく（通常の描画では描かれない）。図を描いた
-    直後の画面を覚えておき、動くたびにそれを戻して部品だけを上に描く。
-    """
-
-    def __init__(self, canvas: FigureCanvas) -> None:
-        self.canvas: FigureCanvas = canvas
-        self.artists: list = []
-        self._background = None
-        self._size: tuple = ()
-        canvas.mpl_connect("draw_event", self._on_draw)
-
-    def set_artists(self, artists: list) -> None:
-        """図を作り直したときに呼ぶ。次に図を描くまで、前の画面は使わない。"""
-        self.artists = artists
-        self._background = None
-
-    def _on_draw(self, _event) -> None:
-        bbox = self.canvas.figure.bbox
-        self._size = bbox.bounds
-        self._background = self.canvas.copy_from_bbox(bbox)
-        self._draw_artists()        # 図を描き直しても、出ているカーソルは残す
-
-    def _draw_artists(self) -> None:
-        for artist in self.artists:
-            if artist.get_visible() and artist.axes is not None:
-                artist.axes.draw_artist(artist)
-
-    def refresh(self) -> None:
-        bbox = self.canvas.figure.bbox
-        if self._background is None or self._size != bbox.bounds:
-            self.canvas.draw_idle()
-            return
-        self.canvas.restore_region(self._background)
-        self._draw_artists()
-        self.canvas.blit(bbox)
-
-
-# × の黒い縁取り。描くたびに作ると _PanelLayer が「変わった」とみなすので共用する
-_CROSS_STROKE: list = [withStroke(linewidth=3.6, foreground="#000000")]
-
-
-class _PanelLayer:
-    """1つのパネルの、足と一緒に動く部品（線・足・札）。
-
-    描画のコードは毎回同じ順で plot / text などを呼ぶ。前回と引数が同じ部品は
-    そのまま使い、違うものだけ作り直して、画面のどこが変わったかを dirty
-    （画面座標の四角 x0, y0, x1, y1）に残す。部品は animated で、軸や目盛りの
-    上に _LivePainter が描く。
-    """
-
-    PAD: float = 12.0       # 線の太さ・× の大きさ・札の余白のぶん（px）
-
-    def __init__(self, ax) -> None:
-        self.ax = ax
-        self.slots: list[dict] = []
-        self.dirty: list[tuple] = []
-        self.legend_slot: dict | None = None
-        self._pos: int = 0
-        self._track: bool = False
-
-    def begin(self, track: bool) -> None:
-        """track: 変わった所を dirty に残す（図を作るときは全体を描くので不要）。"""
-        self._track = track
-        self._pos = 0
-        self.dirty = []
-
-    def end(self) -> None:
-        """今回呼ばれなかった部品を消す。"""
-        for slot in self.slots[self._pos:]:
-            self.dirty.append(self._rect(slot))
-            slot["artist"].remove()
-        del self.slots[self._pos:]
-
-    # ---- 描画のコードから呼ぶもの（引数は Axes の同じ名前のものと同じ）
-    def plot(self, xs, ys, **kwargs) -> None:
-        data = (np.asarray(xs, dtype=float), np.asarray(ys, dtype=float))
-        self._put("plot", data, kwargs, lambda: self.ax.plot(xs, ys, animated=True, **kwargs)[0])
-
-    def axhline(self, y: float, **kwargs) -> None:
-        self._put("hline", y, kwargs, lambda: self.ax.axhline(y, animated=True, **kwargs))
-
-    def axvline(self, x: float, **kwargs) -> None:
-        self._put("vline", x, kwargs, lambda: self.ax.axvline(x, animated=True, **kwargs))
-
-    def text(self, x: float, y: float, text: str, **kwargs) -> None:
-        self._put("text", (x, y, text), kwargs,
-                  lambda: self.ax.text(x, y, text, animated=True, **kwargs))
-
-    def annotate(self, text: str, **kwargs) -> None:
-        self._put("text", text, kwargs,
-                  lambda: self.ax.annotate(text, animated=True, **kwargs))
-
-    def segments(self, segs: list, **kwargs) -> None:
-        self._put("shape", segs, kwargs, lambda: self.ax.add_collection(
-            LineCollection(segs, animated=True, **kwargs)))
-
-    def polygons(self, verts: list, **kwargs) -> None:
-        self._put("shape", verts, kwargs, lambda: self.ax.add_collection(
-            PolyCollection(verts, animated=True, **kwargs)))
-
-    def legend(self, **kwargs) -> None:
-        """凡例。線より手前に描くので部品に入れる（図を作るときだけ呼ぶ）。"""
-        artist = self.ax.legend(**kwargs)
-        artist.set_animated(True)
-        self.legend_slot = {"kind": "text", "artist": artist, "box": None}
-
-    # ----
-    def _put(self, kind: str, data, kwargs: dict, make) -> None:
-        slot: dict | None = self.slots[self._pos] if self._pos < len(self.slots) else None
-        if slot is not None and slot["kind"] == kind and slot["kwargs"] == kwargs:
-            old = slot["data"]
-            if kind == "plot":
-                same: bool = all(
-                    np.array_equal(a, b, equal_nan=True) for a, b in zip(old, data)
-                )
-            else:
-                same = old == data
-            if same:
-                self._pos += 1
-                return
-        new: dict = {"kind": kind, "data": data, "kwargs": kwargs, "box": None}
-        if slot is None and not self._track:
-            new["artist"] = make()
-            self.slots.append(new)
-            self._pos += 1
-            return
-        if slot is None:
-            self.slots.append(new)
-        else:
-            since: float | None = self._changed_since(slot, new)
-            self.dirty.append(self._rect(slot, since))
-            if kind == "plot" and slot["kind"] == kind and slot["kwargs"] == kwargs:
-                # 線は値を入れ替えるだけでよい（作り直すより速い）
-                slot["artist"].set_data(*data)
-                slot["data"] = data
-                self.dirty.append(self._rect(slot, since))
-                self._pos += 1
-                return
-            slot["artist"].remove()
-            self.slots[self._pos] = new
-        new["artist"] = make()
-        if slot is None:
-            self.dirty.append(self._rect(new))
-        else:
-            self.dirty.append(self._rect(new, since))
-        self._pos += 1
-
-    @staticmethod
-    def _changed_since(old: dict, new: dict) -> float | None:
-        """線・足の、変わった所の始まり（x の値）。全体が変わったら None。"""
-        kind: str = new["kind"]
-        if old["kind"] != kind or kind not in ("plot", "shape"):
-            return None
-        if kind == "plot":
-            if old["kwargs"] != new["kwargs"]:
-                return None
-            (ox, oy), (nx, ny) = old["data"], new["data"]
-            if len(ox) != len(nx):
-                return None
-            changed = ~(((ox == nx) | (np.isnan(ox) & np.isnan(nx)))
-                        & ((oy == ny) | (np.isnan(oy) & np.isnan(ny))))
-            # 1つ前の点からの線分も変わる
-            return float(nx[max(int(changed.argmax()) - 1, 0)])
-        # 色などが足ごとの並びのときは、変わった色の足も含める
-        k: int = min(len(old["data"]), len(new["data"]))
-        for i, (a, b) in enumerate(zip(old["data"], new["data"])):
-            if a != b:
-                k = i
-                break
-        for name, value in new["kwargs"].items():
-            before = old["kwargs"].get(name)
-            if before == value:
-                continue
-            if not isinstance(value, list) or not isinstance(before, list):
-                return None
-            for i, (a, b) in enumerate(zip(before, value)):
-                if a != b:
-                    k = min(k, i)
-                    break
-        rest: list = old["data"][k:] + new["data"][k:]
-        return min((p[0] for shape in rest for p in shape), default=None)
-
-    def _rect(self, slot: dict, since: float | None = None) -> tuple:
-        """その部品が画面で占める四角。since があればその x から右だけ。"""
-        box = self.ax.bbox
-        pad: float = self.PAD
-        kind: str = slot["kind"]
-        if kind == "text":
-            if slot["box"] is None:
-                extent = slot["artist"].get_window_extent(self.ax.figure.canvas.get_renderer())
-                slot["box"] = (extent.x0 - pad, extent.y0 - pad,
-                               extent.x1 + pad, extent.y1 + pad)
-            return slot["box"]
-        if kind == "hline":
-            y: float = self.ax.transData.transform((0.0, slot["data"]))[1]
-            return box.x0 - pad, y - 3.0, box.x1 + pad, y + 3.0
-        left: float = box.x0
-        right: float = box.x1 + pad
-        if kind == "vline":
-            left = self.ax.transData.transform((slot["data"], 0.0))[0]
-            right = left + pad
-        elif since is not None:
-            left = self.ax.transData.transform((since, 0.0))[0]
-        return left - pad, box.y0, right, box.y1
-
-    def draw(self, renderer, rects: list[tuple] | None = None) -> None:
-        """部品を奥から順に描く。rects があれば、そこに掛かるものだけ。"""
-        slots: list[dict] = self.slots + ([self.legend_slot] if self.legend_slot else [])
-        for slot in sorted(slots, key=lambda item: item["artist"].get_zorder()):
-            artist = slot["artist"]
-            if rects is None:
-                slot["box"] = None      # 図の大きさや軸が変わったかもしれない
-                artist.draw(renderer)
-                continue
-            x0, y0, x1, y1 = self._rect(slot)
-            hit: list[tuple] = [
-                r for r in rects if r[0] < x1 and r[2] > x0 and r[1] < y1 and r[3] > y0
-            ]
-            if not hit:
-                continue
-            if slot["kind"] == "plot" and slot["kwargs"].get("linestyle") == "none":
-                # × や点は1つずつ描くので重い。描き直す所にあるものだけにする
-                xs, ys = slot["data"]
-                px = self.ax.transData.transform(np.column_stack((xs, np.zeros(len(xs)))))[:, 0]
-                keep = np.zeros(len(xs), dtype=bool)
-                for r in hit:
-                    keep |= (px > r[0] - self.PAD) & (px < r[2] + self.PAD)
-                artist.set_data(xs[keep], ys[keep])
-                artist.draw(renderer)
-                artist.set_data(xs, ys)
-            else:
-                artist.draw(renderer)
-
-
-class _LivePainter:
-    """軸・目盛りだけの画面を覚えておき、_PanelLayer の部品をその上に描く。"""
-
-    def __init__(self, canvas: FigureCanvas) -> None:
-        self.canvas: FigureCanvas = canvas
-        self.layers: list[_PanelLayer] = []
-        self._base = None           # 軸・目盛りだけ
-        self.image = None           # 部品も描いた画面（カーソルは無し）
-
-    def reset(self, layers: list[_PanelLayer]) -> None:
-        self.layers = layers
-        self._base = None
-        self.image = None
-
-    def on_draw(self) -> None:
-        """図全体を描いた直後（draw_event）。"""
-        bbox = self.canvas.figure.bbox
-        self._base = self.canvas.copy_from_bbox(bbox)
-        renderer = self.canvas.get_renderer()
-        for layer in self.layers:
-            layer.draw(renderer)
-        self.image = self.canvas.copy_from_bbox(bbox)
-
-    def repaint(self) -> bool:
-        """変わった所だけ描き直す。前の画面が無ければ False。"""
-        if self._base is None or self.image is None:
-            return False
-        canvas = self.canvas
-        bbox = canvas.figure.bbox
-        width, height = int(bbox.width), int(bbox.height)
-        rects: list[tuple] = []
-        for layer in self.layers:
-            for x0, y0, x1, y1 in layer.dirty:
-                rect: tuple = (
-                    max(int(math.floor(x0)), 0), max(int(math.floor(y0)), 0),
-                    min(int(math.ceil(x1)), width), min(int(math.ceil(y1)), height),
-                )
-                if rect[0] < rect[2] and rect[1] < rect[3]:
-                    rects.append(rect)
-        # ほかの四角に含まれるものは省く
-        rects = [
-            r for i, r in enumerate(rects)
-            if not any(
-                o[0] <= r[0] and o[1] <= r[1] and o[2] >= r[2] and o[3] >= r[3]
-                and (o != r or j < i)
-                for j, o in enumerate(rects) if j != i
-            )
-        ]
-        if not rects:
-            return True
-        # 部品は四角の外にもはみ出して描かれるので、四角の中だけを取り出して
-        # 前の画面に貼る。
-        canvas.restore_region(self._base)
-        renderer = canvas.get_renderer()
-        for layer in self.layers:
-            layer.draw(renderer, rects)
-        patches: list = [canvas.copy_from_bbox(Bbox.from_extents(*r)) for r in rects]
-        canvas.restore_region(self.image)
-        for patch in patches:
-            canvas.restore_region(patch)
-        self.image = canvas.copy_from_bbox(bbox)
-        return True
-
-
 def _bucket_floor(dt: datetime, minutes: int) -> datetime:
     """Floor a datetime to the start of its `minutes`-minute bucket.
 
@@ -3015,28 +2739,27 @@ def _extract_month(bar: BarData) -> str:
 
 
 def _filter_bars_by_month(bars: list[BarData], month: str) -> list[BarData]:
-    """限月でバーをフィルタ。'全て'の場合はフィルタなし"""
-    if month == "全て":
-        return bars
+    """限月でバーをフィルタ"""
     return [b for b in bars if _extract_month(b) == month]
 
 
 def _populate_month_combo(combo: QtWidgets.QComboBox, bars: list[BarData]) -> None:
-    """バーから限月一覧を取得してコンボボックスに設定"""
+    """バーから限月一覧を取得してコンボボックスに設定。以前の選択が無ければ1限月目。"""
     prev_text: str = combo.currentText()
     months: set[str] = set()
     for bar in bars:
         m: str = _extract_month(bar)
         if m:
             months.add(m)
+    items: list[str] = sorted(months)
     combo.clear()
-    combo.addItem("全て")
-    for m in sorted(months):
-        combo.addItem(m)
-    # 以前の選択を復元
-    idx: int = combo.findText(prev_text)
-    if idx >= 0:
-        combo.setCurrentIndex(idx)
+    combo.addItems(items)
+    if prev_text in months:
+        combo.setCurrentText(prev_text)
+    elif items:
+        # 期間が長いと、終わった限月も一覧に入る
+        front: str = front_month(datetime.now(DB_TZ).replace(tzinfo=None))
+        combo.setCurrentText(next((m for m in items if m >= front), items[-1]))
 
 
 def _interpolate_iv_at_delta(
@@ -3091,9 +2814,9 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
     VI_M1_COLOR: str = "#ffb0ff"  # VI1限月固定（薄いピンク）
     # 線上の差分ラベルは |差分| がこの値以上のときだけ出す（小さい動きは省く）
     DIFF_LABEL_MIN: float = 0.5
-    # 先物の価格軸を IV の右目盛りの外へずらす量（pt）
-    # （IV目盛りの列に IV の札＋最後の差分を出すので、その幅ぶん）
-    FUT_AXIS_OFFSET_PT: float = 64.0
+    DAYS_WAIT_MS: int = 500     # 期間を矢印で変えたあと、描き直すまで
+    # 残像: 直近この本数の高値・安値の帯
+    ENVELOPE_WINDOW: int = 20
 
     # ATM IV の系列名とデルタ。線は出さず、先物σの計算に使う。
     ATM_LABEL: str = "ATM (Δ0.50)"
@@ -3112,19 +2835,13 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
 
         self.option_engine: OptionEngine = option_engine
         self.portfolio_name: str = portfolio_name
-        self.fig: Figure = Figure(figsize=(12, 6))
-        self.canvas: FigureCanvas = FigureCanvas(self.fig)
+        self.view: IvSeriesPgView = IvSeriesPgView()
 
-        # Cursor state
-        self._cursor_vline = None
-        self._cursor_text = None
-        self._cursor_date_labels: list[str] = []
-        self._cursor_series: dict[str, list[float]] = {}
-        self._cursor_futures_values: list[float] = []
-        self._cursor_plot_targets: list[tuple[str, str]] = []
-        self._cursor_ax = None
-        self._cursor_cid = None
-        self._cursor_blit: _BlitCursor = _BlitCursor(self.canvas)
+        # カーソルの欄に出す値（最後に描いたもの）
+        self._cursor_dates: list[str] = []
+        self._cursor_lines: list[tuple[str, list[float], str]] = []     # (名前, 値, 書式)
+        # カーソルの今の位置: (足の日時, マウスの x, y)
+        self._cursor_at: tuple[str, float, float] | None = None
 
         # Incremental refresh caches (see _load_daily_option_bars). A full
         # refresh re-reads every bar in 期間; 自動更新 keeps what it already
@@ -3148,6 +2865,8 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
         self._daily_vi_m1: dict[str, float] = {}    # 同じく n225_vi_m1
         # 先物の前日終値（読んだ分足のうち一番新しいものの pre_close）。
         self._fut_pre_close: float = 0.0
+
+        self._drawn: bool = False           # いまの選択で描けたか
 
         self.init_ui()
         self._load_settings()
@@ -3199,7 +2918,9 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
             box.blockSignals(True)
             box.setChecked(data.get(key, default))
             box.blockSignals(False)
+        self.interval_combo.blockSignals(True)
         self.interval_combo.setCurrentText(data.get("interval", "1H"))
+        self.interval_combo.blockSignals(False)
         self.refresh_interval_spin.setValue(data.get("refresh_interval", 1))
         # Setting this checked starts the timer via _on_auto_refresh_toggled.
         self.auto_refresh_check.setChecked(data.get("auto_refresh", True))
@@ -3224,7 +2945,7 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
         The widget is constructed (hidden) at OptionMaster start, so the
         restored 自動更新 setting can start the timer before the chart is ever
         opened. Skip when not visible, and never pop modal warnings for a
-        background refresh (e.g. month = 全て with an intraday 時間足).
+        background refresh (e.g. no data for the month).
 
         incremental=True so the tick only reads the bars recorded since the
         previous refresh instead of re-reading (and re-aggregating) all of
@@ -3232,6 +2953,22 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
         if not self.isVisible():
             return
         self.run_analysis(show_warnings=False, incremental=True)
+
+    def _redraw_now(self, *_args) -> None:
+        """選んだ限月・時間足・期間ですぐに描き直す。"""
+        self._days_timer.stop()
+        self._drawn = False
+        self.run_analysis(show_warnings=False, incremental=True)
+        if not self._drawn:                 # 前の図を残さない
+            self._hide_cursor()
+            self.view.show_message(
+                f"nk-{self.month_combo.currentText()}（{self.interval_combo.currentText()}）"
+                "のデータが見つかりません")
+
+    def _on_days_finished(self) -> None:
+        """期間を Enter で決めた・欄から出た。変わっていれば待たずに描く。"""
+        if self._days_timer.isActive():
+            self._redraw_now()
 
     def _on_refresh_interval_changed(self, minutes: int) -> None:
         """Apply a new interval immediately if auto-refresh is active."""
@@ -3250,6 +2987,7 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         self._refresh_timer.stop()
+        self._days_timer.stop()
         self._save_settings()
         super().closeEvent(event)
 
@@ -3262,15 +3000,31 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
         self.days_spin.setMaximum(90)
         self.days_spin.setValue(21)
         self.days_spin.setSuffix("日")
+        # 打っている途中の数では描かない（Enter か、欄から出たときに決まる）。
+        # 矢印・ホイールは続けて動かすので、止まってから描く。
+        self.days_spin.setKeyboardTracking(False)
+        self.days_spin.setToolTip(
+            "何日ぶんを出すか。\n"
+            "数字を打ったときは Enter（または欄の外をクリック）で確定、\n"
+            "矢印・ホイールは止めて0.5秒後に描き直します。"
+        )
+        self._days_timer: QtCore.QTimer = QtCore.QTimer(self)
+        self._days_timer.setSingleShot(True)
+        self._days_timer.setInterval(self.DAYS_WAIT_MS)
+        self._days_timer.timeout.connect(self._redraw_now)
+        self.days_spin.valueChanged.connect(lambda _days: self._days_timer.start())
+        self.days_spin.editingFinished.connect(self._on_days_finished)
 
         self.month_combo: QtWidgets.QComboBox = QtWidgets.QComboBox()
         self.month_combo.setFixedWidth(100)
+        self.month_combo.currentTextChanged.connect(self._redraw_now)
 
         # 時間足: 1D uses per-strike option chain (current behaviour); intraday
         # intervals resample the futures minute-bar IV (ATM).
         self.interval_combo: QtWidgets.QComboBox = QtWidgets.QComboBox()
         self.interval_combo.addItems(["30m", "1H", "2H", "4H", "8H", "12H", "1D"])
         self.interval_combo.setCurrentText("1H")
+        self.interval_combo.currentTextChanged.connect(self._redraw_now)
 
         # プット・コールはエントリー判定・IV推移と同じ2つのチェック（Δごとに
         # プットとコールを一緒に出す）。色も同じ決め方（_plot_targets）。
@@ -3406,10 +3160,12 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
         vbox.setSpacing(2)
         hbox.setContentsMargins(6, 0, 6, 0)
         vbox.addLayout(hbox)
-        # stretch=1 so the canvas takes all extra vertical space and the
+        # stretch=1 so the chart takes all extra vertical space and the
         # toolbar row stays at its natural (minimal) height.
-        vbox.addWidget(self.canvas, 1)
+        vbox.addWidget(self.view, 1)
         self.setLayout(vbox)
+        self.view.mouse_moved.connect(self._on_mouse_move)
+        self.view.mouse_left.connect(self._hide_cursor)
 
     def build_series(
         self, bars: list[BarData]
@@ -3936,7 +3692,7 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
         month_list_key: tuple = (session_day, days)
         needs_chain: bool = (
             interval_label == "1D"
-            or self.month_combo.count() <= 1
+            or not self.month_combo.count()
             or self._month_list_key != month_list_key
         )
 
@@ -3951,13 +3707,15 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
                         QtWidgets.QMessageBox.Ok,
                     )
                 return
+            # 一覧の入れ直しでは描き直さない（このあと描く）
+            self.month_combo.blockSignals(True)
             _populate_month_combo(self.month_combo, all_bars)
+            self.month_combo.blockSignals(False)
             self._month_list_key = month_list_key
         else:
             all_bars = []
 
         month: str = self.month_combo.currentText()
-        futures_month: str = month if month != "全て" else ""
 
         futures_ohlc: dict[str, tuple[float, float, float, float]] = {}
         pinned_series: dict[str, list[float]] = {}
@@ -3977,154 +3735,37 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
                 pinned_series, anchor_symbols = self.build_strike_anchored_series(
                     bars, date_labels
                 )
-            if futures_month:
-                futures_ohlc = self._load_futures_daily_ohlc(
-                    futures_month, days, incremental
-                )
-                self._add_vi_fix(
-                    series, [self._daily_vi_end.get(d) for d in date_labels],
-                    [self._daily_vi.get(d) for d in date_labels],
-                    [self._daily_vi_m1.get(d) for d in date_labels],
-                )
+            futures_ohlc = self._load_futures_daily_ohlc(month, days, incremental)
+            self._add_vi_fix(
+                series, [self._daily_vi_end.get(d) for d in date_labels],
+                [self._daily_vi.get(d) for d in date_labels],
+                [self._daily_vi_m1.get(d) for d in date_labels],
+            )
         else:
             # Intraday: resample the futures minute-bar IV to the chosen interval.
-            if not futures_month:
-                if show_warnings:
-                    QtWidgets.QMessageBox.warning(
-                        self, "限月未選択",
-                        "時間足(intraday)では限月を選択してください（「全て」不可）",
-                        QtWidgets.QMessageBox.Ok,
-                    )
-                return
             minutes: int = {
                 "30m": 30, "1H": 60, "2H": 120, "4H": 240, "8H": 480, "12H": 720,
             }[interval_label]
             date_labels, series, futures_ohlc = self._build_intraday_series(
-                futures_month, days, minutes, incremental
+                month, days, minutes, incremental
             )
             if not date_labels:
                 if show_warnings:
                     QtWidgets.QMessageBox.warning(
                         self, "データなし",
-                        f"nk-{futures_month} の分足データが見つかりません",
+                        f"nk-{month} の分足データが見つかりません",
                         QtWidgets.QMessageBox.Ok,
                     )
                 return
             # Pinned (固定行使価格) from the recorded 15m per-strike option bars.
             if want_pinned:
                 pinned_series, anchor_symbols = self._build_intraday_pinned(
-                    futures_month, days, minutes, date_labels
+                    month, days, minutes, date_labels
                 )
-
-        futures_prices: dict[str, float] = {d: v[3] for d, v in futures_ohlc.items()}
 
         self.update_chart(
-            date_labels, series,
-            futures_prices, pinned_series, anchor_symbols, futures_ohlc,
+            date_labels, series, pinned_series, anchor_symbols, futures_ohlc
         )
-
-    @staticmethod
-    def _draw_iv_axis_tags(
-        ax, tags: list[tuple[float, float, str]], draw_ax=None,
-        avoid_px: list[float] | None = None,
-    ) -> None:
-        """各線の現在IVを右のY軸の内側（グラフ側）に札（例: 28.2）として表示する。
-
-        右軸の外側は先物の目盛りなので、札はグラフの内側に置いて重ねない。
-        tags は (最後の点のx, 値, 色)。札と最後の点は細い点線でつなぐ。
-        値が近い札は重ならないよう上下にずらす。avoid_px（先物の現在値の札など、同じ列にある
-        札の画面Y座標）とも重ならないようにずらす。draw_ax を省くと ax に
-        描く（IV軸は先物の twin 軸より前面なので、先物の線より手前に出る）。
-        """
-        draw_ax = draw_ax if draw_ax is not None else ax
-        if not tags:
-            return
-        y0, y1 = ax.get_ylim()
-        # 札は (x, 値, 色) か (x, 値, 色, 最後の差分) か
-        # (x, 値, 色, 最後の差分, 減衰か)。差分は接続線の上に出す。
-        # 減衰の札は塗りつぶさず、黒地に色の枠・色の文字で本線の札と区別する。
-        tags = [
-            (
-                t[0], t[1], t[2],
-                t[3] if len(t) > 3 else None,
-                bool(t[4]) if len(t) > 4 else False,
-            )
-            for t in tags if y0 <= t[1] <= y1
-        ]
-        if not tags:
-            return
-
-        # 札は軸の外（右の IV目盛りの列）に置くので、グラフの右に余白は
-        # 取らない。最後の点から軸の右端まで点線でつなぐ。
-
-        to_px = ax.transData.transform
-        from_px = ax.transData.inverted().transform
-        min_gap_px: float = 15.0
-        items = sorted(
-            ((to_px((0, v))[1], lx, v, c, d, k) for lx, v, c, d, k in tags),
-            key=lambda t: t[0],
-        )
-        avoid: list[float] = sorted(avoid_px or [])
-        placed: list[float] = []
-        for py, _lx, _v, _c, _d, _k in items:
-            if placed and py - placed[-1] < min_gap_px:
-                py = placed[-1] + min_gap_px
-            for r in avoid:
-                if abs(py - r) < min_gap_px:
-                    py = r + min_gap_px
-            placed.append(py)
-        # 上にはみ出したら、上端から下へ並べ直す（避ける札も守る）
-        top_px: float = ax.transAxes.transform((0, 1))[1] - min_gap_px / 2
-        if placed and placed[-1] > top_px:
-            ceiling: float = top_px
-            for i in range(len(placed) - 1, -1, -1):
-                py = min(placed[i], ceiling)
-                for r in reversed(avoid):
-                    if abs(py - r) < min_gap_px:
-                        py = r - min_gap_px
-                placed[i] = py
-                ceiling = py - min_gap_px
-
-        trans = blended_transform_factory(ax.transAxes, ax.transData)
-        fig = ax.figure
-        # 札は軸の右端のすぐ外、差分はその右（どちらも IV目盛りの列の中）
-        tag_trans = offset_copy(trans, fig=fig, x=3, y=0, units="points")
-        diff_trans = offset_copy(trans, fig=fig, x=36, y=0, units="points")
-        for (_py_orig, lx, v, c, d, is_decay), py in zip(items, placed):
-            y_tag: float = from_px((0, py))[1]
-            if is_decay:
-                text_color: str = c
-                tag_bbox = dict(boxstyle="round,pad=0.18", fc="black", ec=c,
-                                lw=1.0, alpha=0.9)
-                link_style = (0, (1, 2))
-                link_alpha: float = 0.6
-            else:
-                text_color = "black"
-                tag_bbox = dict(boxstyle="round,pad=0.18", fc=c, ec="none", alpha=0.95)
-                link_style = (0, (2, 2))
-                link_alpha = 0.9
-            draw_ax.annotate(
-                f"{v:.1f}",
-                xy=(lx, v), xycoords="data",
-                xytext=(1.0, y_tag), textcoords=tag_trans,
-                ha="left", va="center", fontsize=9, fontweight="bold",
-                color=text_color, zorder=8, annotation_clip=False,
-                bbox=tag_bbox,
-                # 最後の点 → 札 をつなぐ線
-                arrowprops=dict(
-                    arrowstyle="-", color=c, lw=0.9, alpha=link_alpha,
-                    linestyle=link_style, shrinkA=0, shrinkB=2,
-                ),
-            )
-            if d is not None:
-                # 札の右に、最後の差分（0.5 未満でも出す）
-                draw_ax.text(
-                    1.0, y_tag, f"{d:+.1f}", transform=diff_trans,
-                    ha="left", va="center", fontsize=8, fontweight="bold",
-                    color=c, zorder=8, clip_on=False,
-                    bbox=dict(boxstyle="square,pad=0.1", fc="black",
-                              alpha=0.7, ec="none"),
-                )
 
     def _plot_targets(
         self, pinned_series: dict[str, list[float]]
@@ -4147,682 +3788,349 @@ class IVTimeSeriesChart(QtWidgets.QWidget):
             for label, delta in shown if label in pinned_series
         ]
 
+    @staticmethod
+    def _decay_theory(values: np.ndarray) -> np.ndarray | None:
+        """IV理論減衰: 直近のピークから 1/√t で減衰する曲線。"""
+        if (~np.isnan(values)).sum() < 3:
+            return None
+        peak: int = int(np.nanargmax(values))
+        base: float = float(np.nanmin(values))
+        spike: float = float(values[peak]) - base
+        if spike <= 0:
+            return None
+        theory = np.full(len(values), np.nan)
+        theory[peak:] = base + spike / np.sqrt(np.arange(1, len(values) - peak + 1))
+        return theory
+
+    def _envelope(self, values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """残像: 直近 ENVELOPE_WINDOW 本の (安値, 高値)。"""
+        lows = np.full(len(values), np.nan)
+        highs = np.full(len(values), np.nan)
+        for i in range(len(values)):
+            window = values[max(0, i - self.ENVELOPE_WINDOW + 1):i + 1]
+            window = window[~np.isnan(window)]
+            if window.size:
+                lows[i], highs[i] = window.min(), window.max()
+        return lows, highs
+
+    @staticmethod
+    def _break_lines(
+        date_labels: list[str]
+    ) -> tuple[list[datetime], list[int], list[int], list[int]]:
+        """(足の日時, 夜間の始まりの足, 日中の始まりの足, 週の始まりの足)。
+
+        セッションは株価チャート・エントリー判定と同じ jpx_session_key で、立会開始を
+        含む足を始まりとする。日足のラベルには時刻が無いので、セッションは出ない。"""
+        times: list[datetime] = []
+        night: list[int] = []
+        day: list[int] = []
+        weeks: list[int] = []
+        last_session: tuple | None = None
+        for i, label in enumerate(date_labels):
+            intraday: bool = len(label) > 10
+            dt: datetime = datetime.strptime(label, "%Y-%m-%d %H:%M" if intraday else "%Y-%m-%d")
+            if times and dt.isocalendar()[:2] != times[-1].isocalendar()[:2]:
+                weeks.append(i)
+            times.append(dt)
+            if not intraday:
+                continue
+            session: tuple = jpx_session_key(dt)
+            if last_session is not None and session != last_session:
+                (day if session[1] else night).append(i)
+            last_session = session
+        return times, night, day, weeks
+
     def update_chart(
         self,
         date_labels: list[str],
         series: dict[str, list[float]],
-        futures_prices: dict[str, float] | None = None,
-        pinned_series: dict[str, list[float]] | None = None,
-        anchor_symbols: dict[str, str] | None = None,
-        futures_ohlc: dict[str, tuple[float, float, float, float]] | None = None,
+        pinned_series: dict[str, list[float]],
+        anchor_symbols: dict[str, str],
+        futures_ohlc: dict[str, tuple[float, float, float, float]],
     ) -> None:
-        self.fig.clear()
-        if pinned_series is None:
-            pinned_series = {}
-        if anchor_symbols is None:
-            anchor_symbols = {}
-        # 右側は「IV目盛り → 先物の価格目盛り」の順。先物の軸と札（前日終値・
-        # σの値段）はこの分（pt）だけ外側にずらして、IV目盛りと重ねない。
-        fut_axis_off: float = self.FUT_AXIS_OFFSET_PT
-
-        x = np.arange(len(date_labels))
-
-        plot_targets: list[tuple[str, str]] = self._plot_targets(pinned_series)
-
-        show_envelope: bool = self.envelope_check.isChecked()
-        show_pinned: bool = bool(pinned_series)
-        envelope_window: int = 20
-
-        ax = self.fig.add_subplot(111)
-
-        def _compute_theory(arr: np.ndarray) -> np.ndarray | None:
-            """Return the 1/√t decay theory curve from the most-recent peak, or None."""
-            valid_mask = ~np.isnan(arr)
-            if valid_mask.sum() < 3:
-                return None
-            peak_idx = int(np.nanargmax(arr))
-            peak_v = float(arr[peak_idx])
-            base_v = float(np.nanmin(arr))
-            spike = peak_v - base_v
-            if spike <= 0:
-                return None
-            theory = np.full(len(arr), np.nan)
-            for j in range(peak_idx, len(arr)):
-                theory[j] = base_v + spike / np.sqrt(j - peak_idx + 1)
-            return theory
-
-        # 各線の現在IV（最後の有効値）— 右のY軸の内側に札として出す。
-        # (最後の点のx, 値, 色)
-        iv_axis_tags: list[tuple] = []
-        def _last_valid(vals) -> tuple[float, float] | None:
-            """最後の有効な点 (x, 値)。"""
-            for i in range(len(vals) - 1, -1, -1):
-                v = vals[i]
-                if v is not None and not np.isnan(v):
-                    return float(x[i]), float(v)
-            return None
-
-        def _last_diff(vals) -> tuple[int, float | None]:
-            """最後の有効な点の添字と、その1本前との差分（1本前が欠測なら None）。
-            札への接続線の上に出す差分（0.5 未満でも出す）に使う。"""
-            for i in range(len(vals) - 1, -1, -1):
-                v = vals[i]
-                if v is not None and not np.isnan(v):
-                    if i >= 1 and not np.isnan(vals[i - 1]):
-                        return i, float(v - vals[i - 1])
-                    return i, None
-            return -1, None
-
-        def _add_decay_tag(theory: np.ndarray, tag_color: str) -> None:
-            """理論減衰の現在値（最後の有効値）を右の IV目盛りの列に札で出す。"""
-            last_theory = _last_valid(theory)
-            if last_theory is not None:
-                iv_axis_tags.append((*last_theory, tag_color, None, True))
-
-        def _draw_envelope(vals: list[float], env_color: str) -> None:
-            """IV残像: 直近 envelope_window 本の高値・安値の帯（線の後ろ）。"""
-            arr_e = np.array(vals, dtype=float)
-            n = len(arr_e)
-            roll_hi = np.full(n, np.nan)
-            roll_lo = np.full(n, np.nan)
-            for i in range(n):
-                j0 = max(0, i - envelope_window + 1)
-                window = arr_e[j0:i + 1]
-                valid = window[~np.isnan(window)]
-                if valid.size:
-                    roll_hi[i] = valid.max()
-                    roll_lo[i] = valid.min()
-            mask = ~(np.isnan(roll_hi) | np.isnan(roll_lo))
-            if mask.any():
-                ax.fill_between(
-                    x, roll_lo, roll_hi, where=mask,
-                    color=env_color, alpha=0.2, linewidth=0,
-                )
+        panel: PgPanel = self.view.panel
+        layer = panel.layer
+        layer.begin()
+        n: int = len(date_labels)
+        xs = np.arange(n, dtype=float)
+        levels: list[float] = []            # 縦軸に収める値
+        tags: list[IvTag] = []              # 右の IV目盛りの列に出す札
+        legend: list[tuple[str, str, str]] = []
+        self._cursor_dates = date_labels
+        self._cursor_lines = []
 
         # IV推移・エントリー判定 の線と同じ見た目（太さ・薄さ・黒で縁取った ×）。
         # 足の間隔が狭くて × がつながるときは、× なしではっきり描く。
-        # 余白はまだ決まっていないので、軸の幅は図の幅の約9割とみる。
-        n_points: int = max(len(date_labels), 1)
-        marks_on: bool = self.fig.bbox.width * 0.9 / n_points >= 6.0
-        mark_size: float = min(7.0, max(4.0, 7.0 * (60 / n_points) ** 0.5))
+        marks_on: bool = self.view.plot_width() / max(n, 1) >= 6.0
+        mark_size: float = min(7.0, max(4.0, 7.0 * (60 / max(n, 1)) ** 0.5))
 
-        def _draw_iv_line(
-            vals: list[float], line_color: str, line_style: str, label: str, zorder: float
+        def draw_line(
+            values: list[float], color: str, label: str, strike: str, dashed: bool, zorder: float,
+            decay: bool, decay_style: str, decay_alpha: float, diff_va: str,
         ) -> None:
-            ax.plot(
-                x, vals, color=line_color, linewidth=2.0 if marks_on else 1.4,
-                linestyle=line_style, alpha=0.7 if marks_on else 0.95, zorder=zorder,
+            """1本の IV の線と、残像・理論減衰・差分・右の札。"""
+            ys = np.array(values, dtype=float)
+            valid = np.flatnonzero(~np.isnan(ys))
+            if not valid.size:
+                return
+            levels.extend((float(np.nanmin(ys)), float(np.nanmax(ys))))
+            last: int = int(valid[-1])
+            # 最後の差分（1本前が欠測なら出さない）
+            last_diff: float | None = None
+            if last and not np.isnan(ys[last - 1]):
+                last_diff = float(ys[last] - ys[last - 1])
+            tags.append((last, float(ys[last]), color, last_diff, False))
+
+            if self.envelope_check.isChecked():
+                layer.band(xs, *self._envelope(ys), color=color, alpha=0.2, zorder=1.0)
+            layer.plot(
+                xs, ys, color=color, linewidth=2.0 if marks_on else 1.4,
+                linestyle="--" if dashed else "-", alpha=0.7 if marks_on else 0.95,
+                zorder=zorder,
             )
             if marks_on:
-                ax.plot(
-                    x, vals, linestyle="none", color=line_color,
-                    marker="x", markersize=mark_size, markeredgewidth=1.6,
-                    path_effects=[withStroke(linewidth=3.6, foreground="#000000")],
-                    zorder=zorder + 0.05,
+                layer.plot(
+                    xs, ys, linestyle="none", color=color, marker="x",
+                    markersize=mark_size, markeredgewidth=1.6, zorder=zorder + 0.05,
                 )
-            # 凡例用（線と × を1つにまとめて出す）
-            ax.plot(
-                [], [], color=line_color, linewidth=2.0, linestyle=line_style,
-                marker="x" if marks_on else "", markersize=5, markeredgewidth=1.6,
-                label=label,
-            )
+            legend.append((("╌╌" if dashed else "━") + ("×" if marks_on else ""), color, label + strike))
 
-        # --- 日経VI固定・VI1限月固定（先物の移動分を除いたVI）----------------
-        vi_shown: dict[str, list[float]] = {}       # カーソルに出すVI
-        for vi_label, vi_check, vi_color in (
+            theory: np.ndarray | None = self._decay_theory(ys) if decay else None
+            if theory is not None:
+                layer.plot(
+                    xs, theory, color=color, linewidth=1.0, linestyle=decay_style,
+                    alpha=decay_alpha, zorder=2.0,
+                )
+                levels.append(float(np.nanmax(theory)))
+                tags.append((n - 1, float(theory[-1]), color, None, True))
+                legend.append(("╌╌" if decay_style == "--" else "┈┈", color, f"{label} 理論減衰"))
+
+            # 前の足との差分を線の上に出す。小さい動きは省く（最後の差分は札の右に
+            # 必ず出る）。
+            for i in range(1, n):
+                diff: float = ys[i] - ys[i - 1]
+                if np.isnan(diff) or abs(diff) < self.DIFF_LABEL_MIN:
+                    continue
+                layer.text(
+                    i - 0.5, float(ys[i - 1] + ys[i]) / 2, f"{diff:+.1f}",
+                    ha="center", va=diff_va, fontsize=9, fontweight="bold", color=color,
+                    bbox=dict(fc="#000000", alpha=0.7), zorder=3.0,
+                )
+
+        # --- 日経VI固定・VI1限月固定（先物の移動分を除いたVI）
+        # IV推移 と同じく、VIは PUT / CALL の線（2.5）より手前
+        for label, check, color in (
             ("日経VI固定", self.vi_check, self.VI_COLOR),
             ("VI1限月固定", self.vi_m1_check, self.VI_M1_COLOR),
         ):
-            vi_values = series.get(vi_label)
-            if not vi_check.isChecked() or not vi_values:
+            values = series.get(label)
+            if not check.isChecked() or not values:
                 continue
-            vi_shown[vi_label] = vi_values
-            if np.any(~np.isnan(np.array(vi_values, dtype=float))):
-                last_vi = _last_valid(vi_values)
-                _vi_idx, vi_last_diff = _last_diff(vi_values)
-                if last_vi is not None:
-                    iv_axis_tags.append((*last_vi, vi_color, vi_last_diff))
-                # 残像（直近20本の高値・安値の帯）
-                if show_envelope:
-                    _draw_envelope(vi_values, vi_color)
-                # IV推移 と同じく、VIは PUT / CALL の線（2.5）より手前
-                _draw_iv_line(vi_values, vi_color, "-", vi_label, 2.51)
-                # IV理論減衰（直近のピークから 1/√t で減衰）
-                if self.vi_decay_check.isChecked():
-                    vi_theory = _compute_theory(np.array(vi_values, dtype=float))
-                    if vi_theory is not None:
-                        ax.plot(
-                            x, vi_theory,
-                            color=vi_color, linewidth=1.0, linestyle="--",
-                            alpha=0.7, label=f"{vi_label} 理論減衰",
-                        )
-                        _add_decay_tag(vi_theory, vi_color)
-                # 前の足との差分を線の上に表示。
-                for i in range(1, len(vi_values)):
-                    prev_v: float = vi_values[i - 1]
-                    curr_v: float = vi_values[i]
-                    if np.isnan(prev_v) or np.isnan(curr_v):
-                        continue
-                    # 0.5 未満は出さない（最後の差分は接続線の上に必ず出る）
-                    if abs(curr_v - prev_v) < self.DIFF_LABEL_MIN:
-                        continue
-                    ax.text(
-                        (x[i - 1] + x[i]) / 2, (prev_v + curr_v) / 2,
-                        f"{curr_v - prev_v:+.1f}",
-                        ha="center", va="bottom", fontsize=9,
-                        color=vi_color, fontweight="bold",
-                        bbox=dict(facecolor="black", alpha=0.7, edgecolor="none", pad=1),
-                    )
-
-        # --- Strike-anchored (pinned) IV — dotted line on the main IV chart ---
-        # Tracks one specific contract per Δ-target so its IV move is not
-        # contaminated by the chain rolling along the smile when futures move.
-        if show_pinned:
-            for label, pin_color in plot_targets:
-                pinned_values = pinned_series.get(label)
-                if not pinned_values:
-                    continue
-                arr = np.array(pinned_values, dtype=float)
-                if not np.any(~np.isnan(arr)):
-                    continue
-                last_pin = _last_valid(pinned_values)
-                _pin_idx, pin_last_diff = _last_diff(pinned_values)
-                if last_pin is not None:
-                    iv_axis_tags.append((*last_pin, pin_color, pin_last_diff))
-                anchor_sym = anchor_symbols.get(label, "")
-                # Pull strike out of "nk-2606-P-54000" → "54000" for the legend.
-                if show_envelope:
-                    _draw_envelope(pinned_values, pin_color)
-                strike_str: str = anchor_sym.split("-")[-1] if anchor_sym else ""
-                pinned_label: str = f"{label} ピン留め(K={strike_str})" if strike_str else f"{label} ピン留め"
-                _draw_iv_line(pinned_values, pin_color, "--", pinned_label, 2.5)
-
-                # IV理論減衰（ピン留め線）— 直近のピークから 1/√t。
-                # ピン留め線自体が破線なので、こちらは点線で区別する。
-                if self.pinned_decay_check.isChecked():
-                    pin_theory = _compute_theory(arr)
-                    if pin_theory is not None:
-                        ax.plot(
-                            x, pin_theory,
-                            color=pin_color, linewidth=1.0, linestyle=":",
-                            alpha=0.8, label=f"{label} ピン留め 理論減衰",
-                        )
-                        _add_decay_tag(pin_theory, pin_color)
-
-                # 前日差（固定ストライクの日次IV差）をピン留め線上に表示。
-                # VIの線のラベル（点の上側）と重ならないよう下側 (va="top") に置く。
-                for i in range(1, len(pinned_values)):
-                    prev_v: float = pinned_values[i - 1]
-                    curr_v: float = pinned_values[i]
-                    if np.isnan(prev_v) or np.isnan(curr_v):
-                        continue
-                    # 0.5 未満は出さない（最後の差分は接続線の上に必ず出る）
-                    if abs(curr_v - prev_v) < self.DIFF_LABEL_MIN:
-                        continue
-                    ax.text(
-                        (x[i - 1] + x[i]) / 2, (prev_v + curr_v) / 2,
-                        f"{curr_v - prev_v:+.1f}",
-                        ha="center", va="top", fontsize=9,
-                        color=pin_color, fontweight="bold",
-                        bbox=dict(facecolor="black", alpha=0.7, edgecolor="none", pad=1),
-                    )
-
-        ax.legend(loc="upper left", fontsize=8, framealpha=0.7)
-        ax.grid(True, alpha=0.3)
-
-        # Plot futures price on secondary Y-axis as daily OHLC candlesticks.
-        futures_values: list[float] = []
-        if futures_prices:
-            for d in date_labels:
-                price = futures_prices.get(d, float("nan"))
-                futures_values.append(price)
-
-        # 「先物」OFF: 先物を描かない（ax2 が None のままなので、現在値・
-        # 前日終値・σ線・カーソルの先物値もまとめて出ない）。
-        show_futures: bool = self.futures_check.isChecked()
-        if not show_futures:
-            futures_values = []
-
-        ax2 = None
-        if show_futures and futures_ohlc and any(d in futures_ohlc for d in date_labels):
-            # Candles drawn exactly like 株価チャート's CandleItem:
-            #   陽線 = UP_COLOR filled, 陰線 = DOWN_COLOR hollow, 1px ヒゲ.
-            #
-            # They are painted into the IV axes (not the twin) through a
-            # price→axes-fraction transform, because matplotlib paints one
-            # whole axes before the other: anything in the twin ends up under
-            # the primary axes' grid, and the grey grid then cuts through the
-            # ヒゲ. With every artist in one axes a single z-stack holds:
-            #   grid (axisbelow) → 先物 → option IV lines.
-            up_color: str = "#ff4b4b"       # 陽線 (close >= open) — 株価チャット UP_COLOR
-            down_color: str = "#4bffff"     # 陰線 (close < open) — 株価チャット DOWN_COLOR
-            body_w: float = 0.6
-
-            ohlc_points: list[tuple[int, tuple[float, float, float, float]]] = [
-                (xi, futures_ohlc[d])
-                for xi, d in enumerate(date_labels) if d in futures_ohlc
-            ]
-            lo: float = min(v[2] for _, v in ohlc_points)
-            hi: float = max(v[1] for _, v in ohlc_points)
-            pad: float = (hi - lo) * 0.05 or 1.0
-            lo -= pad
-            hi += pad
-            span: float = hi - lo or 1.0
-
-            # The twin only carries the right-hand price axis now.
-            ax2 = ax.twinx()
-            ax2.set_ylim(lo, hi)
-            ax2.grid(False)
-            ax.set_zorder(ax2.get_zorder() + 1)
-            ax.patch.set_visible(False)
-
-            ax.set_axisbelow(True)          # grid under every artist
-            iv_ylim: tuple[float, float] = ax.get_ylim()
-            trans = ax.get_xaxis_transform()        # x = data, y = axes fraction
-
-            def _fy(price: float) -> float:
-                return (price - lo) / span
-
-            # 足ごとに部品を作ると図の組み立てが遅いので、まとめて描く
-            # （エントリー判定と同じ）。線の端・角の形は Line2D / Rectangle に合わせる。
-            wick_segs: list = []
-            wick_colors: list[str] = []
-            flat_segs: list = []
-            flat_colors: list[str] = []
-            bodies: list = []
-            body_faces: list[str] = []
-            body_edges: list[str] = []
-            for xi, (o, h, l, c) in ohlc_points:
-                up: bool = c >= o
-                color: str = up_color if up else down_color
-                body_top: float = max(o, c)
-                body_bottom: float = min(o, c)
-                # ヒゲ: only the shadows outside the body, so nothing runs
-                # through a hollow 陰線 (CandleItem's black body hides it).
-                if h > body_top:
-                    wick_segs.append([(xi, _fy(body_top)), (xi, _fy(h))])
-                    wick_colors.append(color)
-                if body_bottom > l:
-                    wick_segs.append([(xi, _fy(l)), (xi, _fy(body_bottom))])
-                    wick_colors.append(color)
-                left: float = xi - body_w / 2
-                right: float = xi + body_w / 2
-                if body_top == body_bottom:
-                    # Doji: a flat line, as in CandleItem (both shadows above
-                    # already meet at it, so the wick reads as one line)
-                    flat_segs.append([(left, _fy(o)), (right, _fy(o))])
-                    flat_colors.append(color)
-                else:
-                    y0, y1 = _fy(body_bottom), _fy(body_top)
-                    bodies.append([(left, y0), (right, y0), (right, y1), (left, y1)])
-                    body_faces.append(color if up else "none")
-                    body_edges.append(color)
-            for segs, seg_colors, seg_z in (
-                (wick_segs, wick_colors, 1.2), (flat_segs, flat_colors, 1.3),
-            ):
-                if segs:
-                    ax.add_collection(LineCollection(
-                        segs, colors=seg_colors, linewidths=PEN_WIDTH_PX,
-                        capstyle="projecting", transform=trans, zorder=seg_z,
-                    ), autolim=False)
-            if bodies:
-                ax.add_collection(PolyCollection(
-                    bodies, facecolors=body_faces, edgecolors=body_edges,
-                    linewidths=PEN_WIDTH_PX, joinstyle="miter",
-                    transform=trans, zorder=1.3,
-                ), autolim=False)
-
-            ax.set_ylim(iv_ylim)            # the candles must not rescale IV
-            ax2.set_ylabel("先物価格", color="#66ff66")
-            ax2.tick_params(axis="y", labelcolor="#66ff66")
-            ax2.legend(
-                handles=[
-                    Patch(facecolor=up_color, edgecolor=up_color, label="先物 陽線"),
-                    Patch(facecolor="none", edgecolor=down_color, label="先物 陰線"),
-                ],
-                loc="upper right", fontsize=8, framealpha=0.7,
+            self._cursor_lines.append((label, values, "{:.1f}"))
+            draw_line(
+                values, color, label, "", False, 2.51,
+                self.vi_decay_check.isChecked(), "--", 0.7, "bottom",
             )
-        elif show_futures and futures_prices and any(not np.isnan(v) for v in futures_values):
-            # Fallback to a line when only close prices are available
-            ax2 = ax.twinx()
-            # Keep the futures line behind the IV lines (see note above).
-            ax.set_zorder(ax2.get_zorder() + 1)
-            ax.patch.set_visible(False)
-            ax2.plot(
-                x, futures_values,
-                color="#66ff66", linewidth=1.5, linestyle="-",
-                label="先物", marker=".", markersize=3, alpha=0.8,
-            )
-            ax2.set_ylabel("先物価格", color="#66ff66")
-            ax2.tick_params(axis="y", labelcolor="#66ff66")
-            ax2.legend(loc="upper right", fontsize=8, framealpha=0.7)
 
-        # 最新の ATM IV（年率%）。先物σ（横線・現在値のσ）の 1σ に使う。
+        # --- ピン留め線（固定行使価格）: 銘柄を固定するので、先物が動いて Δ の
+        # 行使価格が入れ替わっても IV の動きが混ざらない。線が破線なので減衰は点線。
+        for label, color in self._plot_targets(pinned_series):
+            values = pinned_series[label]
+            strike: str = anchor_symbols.get(label, "").split("-")[-1]
+            self._cursor_lines.append((
+                f"{label}@K{strike}" if strike else label, values, "{:.1f}%"
+            ))
+            draw_line(
+                values, color, f"{label} ピン留め", f"(K={strike})" if strike else "",
+                True, 2.5, self.pinned_decay_check.isChecked(), ":", 0.8, "top",
+            )
+
+        iv_lo: float = min(levels, default=0.0)
+        iv_hi: float = max(levels, default=1.0)
+        pad: float = (iv_hi - iv_lo) * 0.05 or 0.5
+        panel.y_range = (iv_lo - pad, iv_hi + pad)
+        # 足の左右に隙間を作らない（最初の足・最後の足が軸に接する）
+        panel.x_range = (-0.5, n - 0.5)
+
+        bars: list[tuple[int, tuple[float, float, float, float]]] = [
+            (i, futures_ohlc[d]) for i, d in enumerate(date_labels) if d in futures_ohlc
+        ] if self.futures_check.isChecked() else []
+        if bars:
+            closes: list[float] = [float("nan")] * n
+            for i, bar in bars:
+                closes[i] = bar[3]
+            self._cursor_lines.append(("先物", closes, "{:.0f}"))
+            self._draw_futures(bars, series)
+        else:
+            self.view.set_price_scale(None)
+            self.view.set_price_legend([])
+
+        # --- 縦線。足の中心ではなく1本前との境目に引く（右側が新しいセッション）。
+        times, night, day, weeks = self._break_lines(date_labels)
+        for indexes, color, width, style, alpha, zorder in (
+            (night, "#9aa0a6", 0.8, "-", 0.45, 0.1),
+            # 日中（08:45）開始はエントリー判定と同じ濃いめのグレーの破線
+            (day, "#646464", 0.9, "--", 0.9, 0.6),
+            # 週の変わり目は株価チャートと同じ白の実線
+            (weeks, "#ffffff", 1.6, "-", 0.75, 0.5),
+        ):
+            for i in indexes:
+                layer.axvline(
+                    i - 0.5, color=color, linewidth=width, linestyle=style,
+                    alpha=alpha, zorder=zorder,
+                )
+
+        month: str = self.month_combo.currentText()
+        interval: str = self.interval_combo.currentText()
+        self._drawn = True
+        self.view.show_graph()
+        self.view.title.setText(f"IV時系列（限月{month}）")
+        layer.legend(legend, columns=1)
+        layer.links(tags)
+        self.view.iv_axis.set_tags(tags)
+        layer.end()
+        self.view.set_times(times, night, interval == "1D")
+        self.view.finish(times, (month, interval))
+        self._show_cursor()
+
+    def _draw_futures(
+        self, bars: list[tuple[int, tuple[float, float, float, float]]],
+        series: dict[str, list[float]],
+    ) -> None:
+        """先物の足・現在値・前日終値・σ線。値段を IV の高さに直して描く。"""
+        layer = self.view.panel.layer
+        iv_lo, iv_hi = self.view.panel.y_range
+        lo: float = min(bar[2] for _i, bar in bars)
+        hi: float = max(bar[1] for _i, bar in bars)
+        pad: float = (hi - lo) * 0.05 or 1.0
+        lo, hi = lo - pad, hi + pad
+        slope: float = (hi - lo) / (iv_hi - iv_lo)      # IV 1ポイントぶんの値段
+        self.view.set_price_scale((lo - iv_lo * slope, slope))
+
+        def height(price: float) -> float:
+            return iv_lo + (price - lo) / slope
+
+        # --- 足。株価チャートと同じ: 陽線は赤の塗り、陰線は水色の白抜き
+        up_color: str = "#ff4b4b"
+        down_color: str = "#4bffff"
+        half: float = 0.3
+        wicks: list = []
+        wick_colors: list[str] = []
+        bodies: list = []
+        faces: list[str] = []
+        edges: list[str] = []
+        for i, (o, h, l, c) in bars:
+            color: str = up_color if c >= o else down_color
+            top, bottom = height(max(o, c)), height(min(o, c))
+            # ヒゲは胴の外だけ（白抜きの胴の中に線を通さない）
+            for y0, y1 in ((top, height(h)), (height(l), bottom)):
+                if y1 > y0:
+                    wicks.append(((i, y0), (i, y1)))
+                    wick_colors.append(color)
+            bodies.append((
+                (i - half, bottom), (i + half, bottom), (i + half, top), (i - half, top)
+            ))
+            faces.append(color if c >= o else "none")
+            edges.append(color)
+        layer.segments(wicks, colors=wick_colors, linewidths=1.0, zorder=1.2)
+        layer.polygons(bodies, facecolors=faces, edgecolors=edges, linewidths=1.0, zorder=1.3)
+
+        def axis_tag(price: float, text: str, color: str, **kwargs) -> None:
+            """右の価格目盛りの列の札。"""
+            options: dict = {
+                "xytext": (3, 0), "fontsize": 8, "va": "center", "zorder": 5.0,
+                "bbox": dict(fc="#101418"), **kwargs,
+            }
+            layer.annotate(
+                text, xy=(1.0, height(price)), xycoords=PgPanel.Y_AXIS, ha="left",
+                color=color, **options,
+            )
+
+        legend: list[tuple[str, str, str]] = [
+            ("■", up_color, "先物 陽線"), ("□", down_color, "先物 陰線"),
+        ]
+        # 最新の ATM IV（年率%）→ 日率。先物σ の 1σ に使う。
         atm_now: float | None = next(
             (v for v in reversed(series.get(self.ATM_LABEL) or []) if v and not np.isnan(v)),
             None,
         )
-        # 先物の現在値が 0σ（前日終値）から何σ離れているか（エントリー判定・
-        # 株価チャットと同じ式: (現在値 − 前日終値) / (前日終値 × ATM日率IV)）。
-        fut_now_sigma: float | None = None
+        daily: float = (atm_now or 0.0) / 100.0 / (252 ** 0.5)
+        pre_close: float = self._fut_pre_close
 
-        # Futures current-value: horizontal line + right-edge price tag on the
-        # secondary axis (like 株価チャット's 現在値). Toggled by the checkbox.
-        if ax2 is not None and self.current_price_check.isChecked():
-            last_futures_price: float | None = None
-            for d in reversed(date_labels):
-                v = futures_prices.get(d)
-                if v is not None and not (isinstance(v, float) and np.isnan(v)):
-                    last_futures_price = v
-                    break
-            if last_futures_price is not None:
-                ax2.axhline(
-                    y=last_futures_price, color="#66ff66",
-                    linestyle=(0, (4, 3)), linewidth=1.0, alpha=0.9, zorder=6,
-                )
-                # 札は先物目盛りの列（軸の外）。前日終値・σの札と同じ位置。
-                ax2.annotate(
-                    f"{last_futures_price:,.0f}",
-                    xy=(1.0, last_futures_price),
-                    xycoords=ax2.get_yaxis_transform(),
-                    xytext=(3 + fut_axis_off, 0), textcoords="offset points",
-                    color="black", fontsize=9, fontweight="bold",
-                    va="center", ha="left", zorder=9,
-                    annotation_clip=False,
-                    bbox=dict(boxstyle="round,pad=0.18", fc="#66ff66",
-                              ec="none", alpha=0.95),
-                )
-                # 現在値の札のすぐ上に σ（σ の文字は付けない）。＋は赤、−は水色。
-                if self._fut_pre_close and atm_now:
-                    daily_now: float = atm_now / 100.0 / (252 ** 0.5)
-                    fut_now_sigma = (
-                        (last_futures_price - self._fut_pre_close)
-                        / (self._fut_pre_close * daily_now)
-                    )
-                    ax2.annotate(
-                        f"{fut_now_sigma:+.2f}",
-                        xy=(1.0, last_futures_price),
-                        xycoords=ax2.get_yaxis_transform(),
-                        xytext=(3 + fut_axis_off, 8), textcoords="offset points",
-                        ha="left", va="bottom", fontsize=8, fontweight="bold",
-                        color="#ff4b4b" if fut_now_sigma >= 0 else "#4bffff",
-                        bbox=dict(boxstyle="square,pad=0.2", fc="#101418",
-                                  ec="none"),
-                        annotation_clip=False, zorder=7,
-                    )
-
-        # 先物の前日終値の横線（点数図の 0σ と同じ見た目: 黄の破線、値段は
-        # 右の目盛り列に暗い地・黄色の字の札）。軸の外なら描かない。
-        if ax2 is not None and self._fut_pre_close:
-            pc: float = self._fut_pre_close
-            f_lo, f_hi = ax2.get_ylim()
-            if f_lo <= pc <= f_hi:
-                ax2.axhline(
-                    pc, color="#ffff00", linewidth=0.9, linestyle="--",
-                    alpha=0.8, zorder=5,
-                )
-                ax2.annotate(
-                    f"{pc:,.0f}",
-                    xy=(1.0, pc), xycoords=ax2.get_yaxis_transform(),
-                    xytext=(3 + fut_axis_off, 0), textcoords="offset points",
-                    color="#ffff00", fontsize=8, va="center", ha="left",
-                    bbox=dict(boxstyle="square,pad=0.2", fc="#101418", ec="none"),
-                    annotation_clip=False, zorder=7,
-                )
-
-        # 先物σの横線（点数図と同じ: 前日終値 × (1 ± ATM日率IV × n)、上は赤・
-        # 下は水色の破線）。ATM IV は最新の値。軸は広げず、収まる段だけ描く。
-        if (ax2 is not None and self._fut_pre_close
-                and self.fut_sigma_check.isChecked()):
-            if atm_now:
-                pc = self._fut_pre_close
-                daily: float = atm_now / 100.0 / (252 ** 0.5)
-                f_lo, f_hi = ax2.get_ylim()
-                for mult in SIGMA_STEPS:
-                    for sign, s_color in ((1.0, "#ff4b4b"), (-1.0, "#4bffff")):
-                        price: float = pc * (1 + sign * daily * mult)
-                        if not (f_lo <= price <= f_hi):
-                            continue
-                        ax2.axhline(
-                            price, color=s_color, linewidth=0.9,
-                            linestyle="--", alpha=0.8, zorder=5,
-                        )
-                        ax2.annotate(
-                            f"{sign * mult:+.1f}σ",
-                            xy=(0.0, price), xycoords=ax2.get_yaxis_transform(),
-                            xytext=(4, 0), textcoords="offset points",
-                            color=s_color, fontsize=8, va="center", ha="left",
-                            zorder=7,
-                        )
-                        ax2.annotate(
-                            f"{price:,.0f}",
-                            xy=(1.0, price), xycoords=ax2.get_yaxis_transform(),
-                            xytext=(3 + fut_axis_off, 0), textcoords="offset points",
-                            color=s_color, fontsize=8, va="center", ha="left",
-                            bbox=dict(boxstyle="square,pad=0.2", fc="#101418",
-                                      ec="none"),
-                            annotation_clip=False, zorder=7,
-                        )
-                ax2.set_ylim(f_lo, f_hi)    # σ線で軸を広げない
-
-        n_dates: int = len(date_labels)
-
-        # セッションの変わり目の縦線（日足ラベルには時刻が無いので出ない）。
-        # 株価チャート・エントリー判定と同じ jpx_session_key で、立会開始を
-        # 含む足の手前に引く。時刻を決め打ちしていたときは、1時間足の夜間
-        # （17:00 の足）に 16:00 の足が無く、線が出ていなかった。
-        night_idx: list[int] = []
-        day_idx: list[int] = []
-        prev_session_key: tuple | None = None
-        for i, label_text in enumerate(date_labels):
-            try:
-                bucket_dt = datetime.strptime(label_text, "%Y-%m-%d %H:%M")
-            except ValueError:
-                continue
-            session_key: tuple = jpx_session_key(bucket_dt)
-            if prev_session_key is not None and session_key != prev_session_key:
-                (day_idx if session_key[1] else night_idx).append(i)
-            prev_session_key = session_key
-        # 線は足の中心ではなく1本前との境目に引く（先物チャート・
-        # 株価チャートと同じ）。線の右側が新しいセッション。
-        for i in night_idx:
-            ax.axvline(x=i - 0.5, color="#9aa0a6", linewidth=0.8,
-                              linestyle="-", alpha=0.45, zorder=0)
-        # 日中（08:45）開始はエントリー判定と同じ見た目（濃いめのグレー破線）
-        for i in day_idx:
-            ax.axvline(x=i - 0.5, color="#646464", linewidth=0.9,
-                              linestyle="--", alpha=0.9, zorder=0.6)
-
-        # ---- 週の変わり目の縦線（株価チャートの先物チャートと同じ）
-        # ISO週が変わった最初の位置に白の実線。セッションの区切り（灰色の
-        # 実線・破線）より明るくして、何週ぶん見ているかを数えられるように
-        # する。ラベルは "YYYY-MM-DD" か "YYYY-MM-DD HH:MM"。
-        week_idx: list[int] = []
-        prev_week: tuple | None = None
-        for i, label_text in enumerate(date_labels):
-            try:
-                day = datetime.strptime(label_text[:10], "%Y-%m-%d").date()
-            except ValueError:
-                continue
-            week: tuple = day.isocalendar()[:2]
-            if prev_week is not None and week != prev_week:
-                week_idx.append(i)
-            prev_week = week
-        for i in week_idx:
-            ax.axvline(x=i - 0.5, color="#ffffff", linewidth=1.6,
-                              linestyle="-", alpha=0.75, zorder=0.5)
-
-        if night_idx:
-            # Date labels at night-session boundaries (thin if too many).
-            lstep: int = max(1, len(night_idx) // 15)
-            sel = night_idx[::lstep]
-            tick_positions = sel
-            tick_labels: list[str] = [date_labels[i][5:] for i in sel]
-        else:
-            step: int = max(1, n_dates // 15)
-            tick_positions = [i for i in range(0, n_dates, step)]
-            tick_labels = [date_labels[i][5:] for i in range(0, n_dates, step)]
-
-        month_text: str = self.month_combo.currentText()
-        month_part: str = f"（限月{month_text}）" if month_text != "全て" else "（全限月）"
-        title: str = f"IV時系列{month_part}"
-        ax.set_title(title, fontsize=11, pad=3)
-        ax.set_ylabel("IV (年率%)")
-
-        # IV目盛りを右側にも（左と同じ値。secondary_yaxis は ax の範囲に
-        # 自動で追従する）。先物の価格軸はその外側へずらす。
-        ax.secondary_yaxis("right")
-        if ax2 is not None:
-            ax2.spines["right"].set_position(("outward", fut_axis_off))
-
-        ax.set_xticks(tick_positions)
-        ax.set_xticklabels(tick_labels, rotation=45, ha="right", fontsize=8)
-        ax.set_xlabel("")       # 「日付」は出さない（縦を広く使う）
-
-        # Setup cursor
-        self._cursor_ax = ax
-        self._cursor_date_labels = date_labels
-        self._cursor_series = vi_shown
-        self._cursor_plot_targets = plot_targets
-        self._cursor_pinned_series = (
-            {label: pinned_series[label] for label in pinned_series}
-            if show_pinned else {}
-        )
-        self._cursor_anchor_symbols = dict(anchor_symbols) if show_pinned else {}
-        self._cursor_futures_values = futures_values
-
-        self._cursor_vline = ax.axvline(x=0, color="#ffffff", linewidth=0.5, linestyle="--", alpha=0.5, visible=False, animated=True)
-        self._cursor_text = ax.text(
-            0.02, 0.98, "",
-            transform=ax.transAxes,
-            fontsize=8,
-            color="#ffffff",
-            verticalalignment="top",
-            bbox=dict(boxstyle="round,pad=0.3", fc="#333333", ec="#888888", alpha=0.9),
-            animated=True,
-        )
-        self._cursor_text.set_visible(False)
-        self._cursor_blit.set_artists([self._cursor_vline, self._cursor_text])
-
-        if self._cursor_cid:
-            self.canvas.mpl_disconnect(self._cursor_cid)
-        self._cursor_cid = self.canvas.mpl_connect("motion_notify_event", self._on_mouse_move)
-
-        # 足の左右に隙間を作らない（最初の足・最後の足が軸に接する）
-        if n_dates:
-            ax.set_xlim(-0.5, n_dates - 0.5)
-
-        # 余白は px で決める（ウィンドウ幅によらず、目盛りの分だけ）。
-        #   左: IV目盛り＋「IV (年率%)」
-        #   右: IV目盛りの列（IV の札＋差分）、先物があればその外に
-        #       先物目盛り・札の列＋「先物価格」
-        fig_w_px: float = max(self.fig.get_figwidth() * self.fig.dpi, 1.0)
-        fig_h_px: float = max(self.fig.get_figheight() * self.fig.dpi, 1.0)
-        pt_to_frac: float = self.fig.dpi / 72.0 / fig_w_px
-        pt_to_hfrac: float = self.fig.dpi / 72.0 / fig_h_px
-        # 上: タイトル1行だけ。下: 45°に傾けた日時の目盛りの高さだけ。
-        top_pt: float = 18.0
-        longest: int = max((len(t) for t in tick_labels), default=5)
-        bottom_pt: float = 12.0 + longest * 8 * 0.62 * 0.71
-        left_pt: float = 40.0
-        right_pt: float = fut_axis_off + (60.0 if ax2 is not None else 2.0)
-        self.fig.subplots_adjust(
-            left=min(left_pt * pt_to_frac, 0.15),
-            right=max(1.0 - right_pt * pt_to_frac, 0.75),
-            top=max(1.0 - top_pt * pt_to_hfrac, 0.85),
-            bottom=min(bottom_pt * pt_to_hfrac, 0.2), hspace=0.05,
-        )
-
-        # 先物 0.5σ の幅（σ横線1段の間隔）を、先物の値段と、IV軸での
-        # 高さ（同じ縦の長さが IV で何ポイントか）で右上の先物の凡例に足す。
-        #   先物: 前日終値 × ATM日率IV × 0.5
-        #   IV  : その値段幅 × (IV軸の幅 / 先物軸の幅)
-        if ax2 is not None and self._fut_pre_close and atm_now:
-            half_sigma: float = (
-                self._fut_pre_close * atm_now / 100.0 / (252 ** 0.5) * 0.5
-            )
-            f_lo, f_hi = ax2.get_ylim()
-            i_lo, i_hi = ax.get_ylim()
-            if f_hi > f_lo:
-                iv_equiv: float = half_sigma * (i_hi - i_lo) / (f_hi - f_lo)
-                handles: list = []
-                labels: list[str] = []
-                leg = ax2.get_legend()
-                if leg is not None:
-                    handles = list(
-                        getattr(leg, "legend_handles", None)
-                        or getattr(leg, "legendHandles", [])
-                    )
-                    labels = [t.get_text() for t in leg.get_texts()]
-                # 記号なしの行（文字だけ）
-                blank = Line2D([], [], linestyle="none", marker="none")
-                handles += [blank, blank]
-                labels += [
-                    f"先物 0.5σ = {half_sigma:,.0f}",
-                    f"≒ IV軸 {iv_equiv:.2f}",
+        if pre_close:
+            # σの横線（点数図と同じ: 前日終値 × (1 ± ATM日率IV × n)、上は赤・下は
+            # 水色）と、前日終値の線（0σ、黄）。軸は広げず、収まる段だけ描く。
+            lines: list[tuple[float, str, str]] = [(pre_close, "#ffff00", "")]
+            if daily and self.fut_sigma_check.isChecked():
+                lines += [
+                    (pre_close * (1 + sign * daily * mult), color, f"{sign * mult:+.1f}σ")
+                    for mult in SIGMA_STEPS
+                    for sign, color in ((1.0, up_color), (-1.0, down_color))
                 ]
-                ax2.legend(
-                    handles, labels, loc="upper right",
-                    fontsize=8, framealpha=0.7,
+            for price, color, text in lines:
+                if not lo <= price <= hi:
+                    continue
+                layer.axhline(
+                    height(price), color=color, linewidth=0.9, linestyle="--",
+                    alpha=0.8, zorder=0.7,
                 )
+                axis_tag(price, f"{price:,.0f}", color)
+                if text:
+                    layer.annotate(
+                        text, xy=(0.0, height(price)), xycoords=PgPanel.LEFT, xytext=(4, 0),
+                        color=color, fontsize=8, va="center", ha="left", zorder=0.9,
+                    )
+            if daily:
+                # 先物 0.5σ の幅（σ線1段の間隔）と、同じ縦の長さが IV で何ポイントか
+                half_sigma: float = pre_close * daily * 0.5
+                legend += [
+                    ("", up_color, f"先物 0.5σ = {half_sigma:,.0f}"),
+                    ("", up_color, f"≒ IV軸 {half_sigma / slope:.2f}"),
+                ]
 
-        # 札はレイアウト確定後に置く（画面上の間隔を px で決めるため）。
-        # 先物の札は別の列（先物目盛りの列）なので避けなくてよい。
-        self._draw_iv_axis_tags(ax, iv_axis_tags)
-        self.canvas.draw()
+        # --- 現在値（最新の足の終値）の線と札。札のすぐ上に、前日終値から何σ離れて
+        # いるか（エントリー判定・株価チャートと同じ式）。＋は赤、−は水色。
+        if self.current_price_check.isChecked():
+            price = bars[-1][1][3]
+            color = self.view.PRICE_COLOR
+            layer.axhline(
+                height(price), color=color, linewidth=1.0, linestyle="--", alpha=0.9, zorder=0.8,
+            )
+            axis_tag(
+                price, f"{price:,.0f}", "#000000", fontsize=9, fontweight="bold",
+                bbox=dict(fc=color, alpha=0.95), zorder=7.0,
+            )
+            if pre_close and daily:
+                sigma: float = (price - pre_close) / (pre_close * daily)
+                axis_tag(
+                    price, f"{sigma:+.2f}", up_color if sigma >= 0 else down_color,
+                    xytext=(3, 8), va="bottom", fontweight="bold", zorder=6.0,
+                )
+        self.view.set_price_legend(legend)
 
     def _hide_cursor(self) -> None:
-        """カーソルを消す。出ていなければ何もしない。"""
-        if self._cursor_vline is None or not self._cursor_vline.get_visible():
-            return
-        self._cursor_vline.set_visible(False)
-        self._cursor_text.set_visible(False)
-        self._cursor_blit.refresh()
+        self._cursor_at = None
+        self.view.hide_cursor()
 
     def _on_mouse_move(self, event) -> None:
-        if event.inaxes is None or self._cursor_ax is None:
+        ix: int = min(max(round(event.xdata), 0), len(self._cursor_dates) - 1)
+        self._cursor_at = (self._cursor_dates[ix], event.x, event.y)
+        self._show_cursor()
+
+    def _show_cursor(self) -> None:
+        """カーソルの足の値を欄に出す。描き直したあとも同じ日時に戻す。"""
+        if self._cursor_at is None:
+            return
+        date, x, y = self._cursor_at
+        if date not in self._cursor_dates:
             self._hide_cursor()
             return
-
-        ix: int = int(round(event.xdata))
-        if ix < 0 or ix >= len(self._cursor_date_labels):
-            self._hide_cursor()
-            return
-
-        self._cursor_vline.set_xdata([ix])
-        self._cursor_vline.set_visible(True)
-
-        date_str: str = self._cursor_date_labels[ix]
-        lines: list[str] = [date_str]
-
-        for vi_label in ("日経VI固定", "VI1限月固定"):
-            vi_vals = self._cursor_series.get(vi_label, [])
-            if ix < len(vi_vals) and not np.isnan(vi_vals[ix]):
-                lines.append(f"{vi_label}: {vi_vals[ix]:.1f}")
-
-        # Pinned (strike-anchored) IV values
-        if getattr(self, "_cursor_pinned_series", None):
-            anchor_syms = getattr(self, "_cursor_anchor_symbols", {})
-            for label, _color in self._cursor_plot_targets:
-                pinned_vals = self._cursor_pinned_series.get(label, [])
-                if ix < len(pinned_vals) and not np.isnan(pinned_vals[ix]):
-                    sym = anchor_syms.get(label, "")
-                    strike_part = sym.split("-")[-1] if sym else ""
-                    suffix = f"@K{strike_part}" if strike_part else ""
-                    lines.append(f"{label}{suffix}: {pinned_vals[ix]:.1f}%")
-
-        if self._cursor_futures_values and ix < len(self._cursor_futures_values):
-            fv = self._cursor_futures_values[ix]
-            if not np.isnan(fv):
-                lines.append(f"先物: {fv:.0f}")
-
-        # Convert mouse pixel position to axes fraction to avoid twinx y-coordinate issue
-        ax_frac = self._cursor_ax.transAxes.inverted().transform((event.x, event.y))
-        self._cursor_text.set_position((ax_frac[0] + 0.02, ax_frac[1] + 0.02))
-        self._cursor_text.set_text("\n".join(lines))
-        self._cursor_text.set_visible(True)
-
-        self._cursor_blit.refresh()
+        ix: int = self._cursor_dates.index(date)
+        lines: list[str] = [date]
+        for name, values, form in self._cursor_lines:
+            if ix < len(values) and not np.isnan(values[ix]):
+                lines.append(f"{name}: {form.format(values[ix])}")
+        self.view.set_cursor(ix, x, y, "\n".join(lines))
 
 
 def _point_segment_distance(
@@ -4914,8 +4222,7 @@ class EntrySignalChart(QtWidgets.QWidget):
         self.portfolio_name: str = portfolio_name
         self.event_engine: EventEngine = option_engine.event_engine
 
-        self.fig: Figure = Figure(figsize=(14, 8))
-        self.canvas: FigureCanvas = FigureCanvas(self.fig)
+        self.view: EntryPgView = EntryPgView(self.VOLUME_PANEL_PX)
         self._truncated: bool = False
         self._rows: list[dict] = []
         # The full evaluated history, including the rows before 開始 that the
@@ -4923,17 +4230,11 @@ class EntrySignalChart(QtWidgets.QWidget):
         self._all_rows: list[dict] = []
         self._tick_price: float = 0.0
         self._tick_dirty: bool = False
-        self._cursor_lines: list = []
-        # Horizontal half of the crosshair: one line + one value tag per value
-        # panel, shown only in the panel the mouse is actually in.
-        self._cursor_hlines: list = []
-        self._cursor_tags: list = []
         self._cursor_ix: int = -1
         self._cursor_key: tuple = ()
-        self._cursor_box = None
-        # カーソルの最後の位置 (バー番号, y値, パネル番号)。図を作り直すと
-        # カーソルの部品も新品になるので、これが無いとティック更新のたびに
-        # カーソルが消える。描き直したあと同じ場所へ戻すために覚えておく。
+        self._cursor_text: str = ""     # 読み出しの欄の中身
+        # カーソルの最後の位置 (バー番号, y値, パネル番号)。描き直したあと、値を新しく
+        # して同じ場所へ戻すために覚えておく。
         self._cursor_state: tuple[int, float, int] | None = None
         self._panels: list = []
 
@@ -4943,11 +4244,6 @@ class EntrySignalChart(QtWidgets.QWidget):
         self._range_trends: list[tuple[datetime, datetime]] = []
         self._range_pending: datetime | None = None
         self._range_geoms: list[tuple[int, list[tuple[float, float, float, float]]]] = []
-        # Blitting: the cursor artists are `animated`, so a normal draw skips
-        # them; we cache that clean canvas and repaint only the cursor on top.
-        self._background = None
-        # 足・線・札は変わった所だけ描き直す（毎秒のティック更新用）
-        self._painter: _LivePainter = _LivePainter(self.canvas)
         self._live_key: tuple | None = None
 
         # ピン留め線（固定行使価格）。IV時系列チャートと同じく、最新の足の
@@ -5268,14 +4564,14 @@ class EntrySignalChart(QtWidgets.QWidget):
 
         vbox: QtWidgets.QVBoxLayout = QtWidgets.QVBoxLayout()
         vbox.addLayout(hbox)
-        vbox.addWidget(self.canvas, 1)
+        vbox.addWidget(self.view, 1)
         vbox.addWidget(self.cursor_label)
         self.setLayout(vbox)
 
-        self.canvas.mpl_connect("motion_notify_event", self._on_mouse_move)
-        self.canvas.mpl_connect("axes_leave_event", self._on_mouse_leave)
-        self.canvas.mpl_connect("button_press_event", self._on_canvas_click)
-        self.canvas.mpl_connect("draw_event", self._on_draw)
+        self.view.mouse_moved.connect(self._on_mouse_move)
+        self.view.mouse_left.connect(self._hide_cursor)
+        self.view.mouse_clicked.connect(self._on_view_click)
+        self.view.double_clicked.connect(self._on_double_clicked)
 
         self._sync_start_edit()
         self._sync_end_edit()
@@ -6099,52 +5395,21 @@ class EntrySignalChart(QtWidgets.QWidget):
         return end > datetime.now(DB_TZ)
 
     # -------------------------------------------------------------- cursor
-    def _on_draw(self, event) -> None:
-        """Cache the freshly drawn canvas (cursor artists are excluded)."""
-        self._painter.on_draw()
-        self._background = self._painter.image
-
-    def _blit_cursor(self) -> None:
-        """Repaint just the cursor over the cached canvas.
-
-        A full redraw of this grid costs 0.2-1.5s depending on the bar count,
-        which would make the cursor unusable; blitting keeps it instant."""
-        if self._background is None:
-            self.canvas.draw_idle()
-            return
-        self.canvas.restore_region(self._background)
-        for line in self._cursor_lines:
-            if line.axes is not None:
-                line.axes.draw_artist(line)
-        for (ax, hline, _kind), tag in zip(self._cursor_hlines, self._cursor_tags):
-            if hline.get_visible():
-                ax.draw_artist(hline)
-            if tag.get_visible():
-                ax.draw_artist(tag)
-        if self._cursor_box is not None and self._cursor_box.get_visible():
-            self._cursor_box.axes.draw_artist(self._cursor_box)
-        self.canvas.blit(self.fig.bbox)
-
     def _on_mouse_move(self, event) -> None:
         """Show the values of the bar under the mouse."""
         rows: list[dict] = getattr(self, "_rows", [])
         if not self.cursor_check.isChecked():
             return
-        if not rows or event.inaxes is None or event.xdata is None:
+        if not rows:
             return
 
         ix: int = int(round(event.xdata))
         ix = max(0, min(len(rows) - 1, ix))
         # 再描画後に同じ場所へ戻せるよう、位置を覚えておく
-        if event.inaxes in self._panels:
-            self._cursor_state = (
-                ix,
-                float(event.ydata) if event.ydata is not None else 0.0,
-                self._panels.index(event.inaxes),
-            )
+        self._cursor_state = (ix, event.ydata, self._panels.index(event.panel))
         # Repaint when the bar changes or the pointer moves a pixel vertically
         # (the horizontal hair has to follow it), but not on identical events.
-        key: tuple = (ix, int(event.y or 0), id(event.inaxes))
+        key: tuple = (ix, int(event.y), id(event.panel))
         if key == self._cursor_key:
             return
         self._cursor_key = key
@@ -6152,35 +5417,16 @@ class EntrySignalChart(QtWidgets.QWidget):
         self._cursor_ix = ix
         r: dict = rows[ix]
 
-        # --- horizontal hair + value tag, only in the hovered panel
-        n_bars: int = len(rows)
-        box_on_right: bool = ix <= n_bars - 1 - (n_bars - 1) * 0.2
-        for (ax, hline, kind), tag in zip(self._cursor_hlines, self._cursor_tags):
-            if ax is event.inaxes and event.ydata is not None:
-                y: float = float(event.ydata)
-                hline.set_ydata([y, y])
-                hline.set_visible(True)
-                # The tag sits on the LEFT of the hair by default: that keeps
-                # it inside the axes at the right edge (where it used to be
-                # clipped by the window) and clear of the info box, which
-                # extends to the right. Only at the very left does it flip.
-                x0, x1 = ax.get_xlim()
-                near_left: bool = event.xdata < x0 + (x1 - x0) * 0.10
-                tag.set_ha("left" if near_left else "right")
-                tag.set_position((event.xdata + (0.8 if near_left else -0.8), y))
-                tag.set_text(
-                    f"{y:,.0f}" if kind in ("price", "vol") else f"{y:+.2f}"
-                )
-                tag.set_visible(True)
-            else:
-                hline.set_visible(False)
-                tag.set_visible(False)
+        def show_cursor() -> None:
+            self.view.set_cursor(
+                ix, event.panel, event.ydata,
+                f"{event.ydata:+.2f}" if event.panel is self._panels[1]
+                else f"{event.ydata:,.0f}",
+                self._cursor_text,
+            )
 
         if same_bar:
-            # nothing else changed — just move the hair
-            for line in self._cursor_lines:
-                line.set_visible(True)
-            self._blit_cursor()
+            show_cursor()
             return
 
         def d(key: str) -> str:
@@ -6234,43 +5480,26 @@ class EntrySignalChart(QtWidgets.QWidget):
                 parts.append("枚数(買/売) " + " ".join(volume_parts))
         self.cursor_label.setText("　|　".join(parts))
 
-        for line in getattr(self, "_cursor_lines", []):
-            line.set_xdata([ix, ix])
-            line.set_visible(True)
-
-        if self._cursor_box is not None:
-            lines: list[str] = [
-                time_text,
-                f"先物 {r['close']:,.0f}",
-                f"  H {r['high']:,.0f}  L {r['low']:,.0f}",
-            ]
-            for name, strike, iv, diff in pin_lines:
-                iv_text = "   ---" if iv is None else f"{iv:6.2f}"
-                lines.append(f"{name}固 ({strike}) {iv_text} ({diff})")
-            if self.sigma_check.isChecked() and r.get("d_sigma") is not None:
-                lines.append(f"先物σ      {r['d_sigma']:+6.2f}")
-            if volume_parts:
-                lines.append("枚数 買/売  " + "  ".join(volume_parts))
-            lines.append(f"   {diff_label}")
-            self._cursor_box.set_ha("left" if box_on_right else "right")
-            self._cursor_box.set_position((ix + (0.5 if box_on_right else -0.5), 0.985))
-            self._cursor_box.set_text("\n".join(lines))
-            self._cursor_box.set_visible(True)
-
-        self._blit_cursor()
+        lines: list[str] = [
+            time_text,
+            f"先物 {r['close']:,.0f}",
+            f"  H {r['high']:,.0f}  L {r['low']:,.0f}",
+        ]
+        for name, strike, iv, diff in pin_lines:
+            iv_text = "   ---" if iv is None else f"{iv:6.2f}"
+            lines.append(f"{name}固 ({strike}) {iv_text} ({diff})")
+        if self.sigma_check.isChecked() and r.get("d_sigma") is not None:
+            lines.append(f"先物σ      {r['d_sigma']:+6.2f}")
+        if volume_parts:
+            lines.append("枚数 買/売  " + "  ".join(volume_parts))
+        lines.append(f"   {diff_label}")
+        self._cursor_text = "\n".join(lines)
+        show_cursor()
 
     def _hide_cursor(self) -> None:
-        """カーソルの線・ラベル・情報ボックスをすべて隠す。"""
+        self.view.hide_cursor()
         self._cursor_ix = -1
         self._cursor_key = ()
-        for line in getattr(self, "_cursor_lines", []):
-            line.set_visible(False)
-        for _ax, hline, _kind in getattr(self, "_cursor_hlines", []):
-            hline.set_visible(False)
-        for tag in getattr(self, "_cursor_tags", []):
-            tag.set_visible(False)
-        if self._cursor_box is not None:
-            self._cursor_box.set_visible(False)
 
     def _on_cursor_toggled(self, checked: bool) -> None:
         """カーソルを出す/出さない。"""
@@ -6279,14 +5508,9 @@ class EntrySignalChart(QtWidgets.QWidget):
             return
         self._hide_cursor()
         self.cursor_label.setText("")
-        self._blit_cursor()
 
     def _restore_cursor(self) -> None:
-        """描き直したあと、カーソルを最後の位置へ戻す。
-
-        図を作り直すとカーソルの部品は全部新品（非表示）になるので、
-        覚えておいた位置でマウス移動と同じ処理を一度流す。
-        """
+        """描き直したあと、覚えておいた位置でマウス移動と同じ処理を一度流す。"""
         if not self.cursor_check.isChecked() or self._cursor_state is None:
             return
         if not self._rows or not self._panels:
@@ -6299,7 +5523,7 @@ class EntrySignalChart(QtWidgets.QWidget):
 
         # マウス移動と同じ経路を通すための、最小限のイベント。
         event = SimpleNamespace(
-            inaxes=self._panels[panel], xdata=float(ix), ydata=y, x=0.0, y=0.0
+            panel=self._panels[panel], xdata=float(ix), ydata=y, x=0.0, y=0.0
         )
         self._cursor_key = ()
         self._cursor_ix = -1
@@ -6310,12 +5534,10 @@ class EntrySignalChart(QtWidgets.QWidget):
         if not checked:
             self._range_pending = None
 
-    def _on_canvas_click(self, event) -> None:
+    def _on_view_click(self, event) -> None:
         """先物チャートのクリック: 左で範囲を作り、右で消す。"""
         rows: list[dict] = getattr(self, "_rows", [])
-        if not rows or not self._panels or event.inaxes is not self._panels[0]:
-            return
-        if event.xdata is None:
+        if not rows or not self._panels or event.panel is not self._panels[0]:
             return
 
         ix: int = max(0, min(len(rows) - 1, int(round(event.xdata))))
@@ -6341,18 +5563,22 @@ class EntrySignalChart(QtWidgets.QWidget):
         self._save_settings()
         self._show(self._all_rows or rows)
 
+    def _on_double_clicked(self) -> None:
+        """全体に戻すダブルクリック。その1回目で付いた範囲の始点は捨てる。"""
+        self._range_pending = None
+
     def _remove_range_at(self, event) -> bool:
         """クリック位置に一番近い範囲トレンド線を消す。"""
-        if not self._range_geoms or event.x is None:
+        if not self._range_geoms:
             return False
 
-        axes = self._panels[0]
+        panel: PgPanel = self._panels[0]
         nearest: int | None = None
         best: float = 12.0                  # これより遠ければ消さない（ピクセル）
         for which, segments in self._range_geoms:
             for x0, y0, x1, y1 in segments:
-                px0, py0 = axes.transData.transform((x0, y0))
-                px1, py1 = axes.transData.transform((x1, y1))
+                px0, py0 = panel.to_pixel(x0, y0)
+                px1, py1 = panel.to_pixel(x1, y1)
                 distance: float = _point_segment_distance(
                     event.x, event.y, px0, py0, px1, py1
                 )
@@ -6363,19 +5589,6 @@ class EntrySignalChart(QtWidgets.QWidget):
             return False
         del self._range_trends[nearest]
         return True
-
-    def _on_mouse_leave(self, event) -> None:
-        self._cursor_ix = -1
-        self._cursor_key = ()
-        for line in getattr(self, "_cursor_lines", []):
-            line.set_visible(False)
-        for _ax, hline, _kind in getattr(self, "_cursor_hlines", []):
-            hline.set_visible(False)
-        for tag in getattr(self, "_cursor_tags", []):
-            tag.set_visible(False)
-        if self._cursor_box is not None:
-            self._cursor_box.set_visible(False)
-        self._blit_cursor()
 
     # ---------------------------------------------------------------- live
     def _live_chain(self):
@@ -6506,7 +5719,7 @@ class EntrySignalChart(QtWidgets.QWidget):
         return (
             len(rows), rows[0]["dt"] if rows else None, rows[-1]["dt"] if rows else None,
             self._truncated, tuple(self._pin_strikes.items()),
-            tuple(self.fig.get_size_inches()),
+            self.view.graphics.size().toTuple(),
         )
 
     def _on_fixed_ref_toggled(self, _checked: bool) -> None:
@@ -6544,77 +5757,22 @@ class EntrySignalChart(QtWidgets.QWidget):
         self._show(rows)
 
     def _new_figure(self, rows: list[dict]) -> None:
-        """図を空にして、パネルを並べる。"""
-        self.fig.clear()
-        self._painter.reset([])
-        self._cursor_lines = []
-        self._cursor_hlines = []
-        self._cursor_tags = []
+        """パネルを並べる。足が無ければ、その旨を出す。"""
         self._cursor_ix = -1
         self._cursor_key = ()
-        self._cursor_box = None
-        self._background = None
-
         if not rows:
-            ax = self.fig.add_subplot(111)
-            ax.axis("off")
-            ax.text(0.5, 0.5, "データなし（限月・開始/終了時刻を確認してください）",
-                    ha="center", va="center", color="#888888", fontsize=13)
-            self.canvas.draw()
+            self._panels = []
+            self.view.show_message("データなし（限月・開始/終了時刻を確認してください）")
             self.cursor_label.setText("データなし")
             return
-
-        # Margins in pixels rather than fractions: on a tall window a 6% top
-        # margin turns into a wide empty band above the 先物 panel, and a 5.5%
-        # left margin wastes an inch on a wide one.
-        w_px: float = max(1.0, self.fig.get_size_inches()[0] * self.fig.dpi)
-        h_px: float = max(1.0, self.fig.get_size_inches()[1] * self.fig.dpi)
-        show_volume: bool = self.volume_check.isChecked()
         # 先物 : 前日比IV の高さの比（「高さ」で選んだもの）
-        futures_share: float = (
-            self.panel_ratio_combo.currentData() or self.FUTURES_PANEL_SHARE
+        self._panels = self.view.new_figure(
+            self.volume_check.isChecked(),
+            self.panel_ratio_combo.currentData() or self.FUTURES_PANEL_SHARE,
         )
-        top_margin: float = min(0.12, 26.0 / h_px)
-        bottom_margin: float = min(0.12, 28.0 / h_px)
-        # 株価チャートはパネルどうしを隙間なく積む（GraphicsLayout の
-        # setSpacing(0)）。見比べられるよう、ここも間を空けない。
-        hspace: float = 0.0
-        # 高さの配り方も株価チャートに合わせる。動いている株価チャートを
-        # 実測すると 先物586px / IV417px / 出来高52px だったので、その比で
-        # 分ける。枚数は窓を広げても太らないよう、ピクセルで止める。
-        panel_px: float = h_px * (1.0 - top_margin - bottom_margin)
-        if show_volume:
-            volume_px: float = min(self.VOLUME_PANEL_PX, panel_px * 0.2)
-            rest_px: float = max(2.0, panel_px - volume_px)
-            futures_px: float = rest_px * futures_share
-            height_ratios: list[float] = [
-                futures_px, rest_px - futures_px, volume_px,
-            ]
-        else:
-            height_ratios = [
-                futures_share, 1.0 - futures_share,
-            ]
-        gs = self.fig.add_gridspec(
-            len(height_ratios), 1, height_ratios=height_ratios, hspace=hspace,
-            # 目盛りと軸ラベルを右に出すので、左は最小限・右に場所を取る
-            left=min(0.04, 12.0 / w_px),
-            right=1.0 - min(0.13, 76.0 / w_px),
-            top=1.0 - top_margin,
-            bottom=bottom_margin,
-        )
-        ax_fut = self.fig.add_subplot(gs[0, 0])
-        ax_iv = self.fig.add_subplot(gs[1, 0], sharex=ax_fut)
-        ax_vol = self.fig.add_subplot(gs[2, 0], sharex=ax_fut) if show_volume else None
-        panels: list = [ax_fut, ax_iv] + ([ax_vol] if ax_vol is not None else [])
-        # 目盛りの数値も軸ラベルも右側へ（株価チャートと同じ並び）
-        for panel in panels:
-            panel.yaxis.tick_right()
-            panel.yaxis.set_label_position("right")
-        self._panels = panels
-        self._painter.reset([_PanelLayer(panel) for panel in panels])
 
     def update_chart(self, rows: list[dict], live: bool = False) -> None:
-        """live: 図は前のものを使い、変わった部品だけ描き直す。"""
+        """live: パネル・題名・凡例は前のまま。"""
         self._rows = rows
         if not live:
             self._new_figure(rows)
@@ -6626,27 +5784,17 @@ class EntrySignalChart(QtWidgets.QWidget):
             "基準日比" if self.fixed_ref_check.isChecked() else "前日比"
         )
 
-        panels: list = self._panels
-        layers: list[_PanelLayer] = self._painter.layers
+        panels: list[PgPanel] = self._panels
+        layers: list = [panel.layer for panel in panels]
         for layer in layers:
-            layer.begin(live)
+            layer.begin()
         show_volume: bool = len(panels) > 2
-        ax_fut, ax_iv = panels[:2]
+        fut_panel, iv_panel = panels[:2]
         fut, iv = layers[:2]
-        ax_vol = panels[2] if show_volume else None
+        vol_panel = panels[2] if show_volume else None
         vol = layers[2] if show_volume else None
-        ax_bottom = panels[-1]
-        rescaled: bool = False          # 縦軸の範囲が変わった＝全体を描き直す
-
-        def set_ylim(ax, low: float, high: float) -> None:
-            nonlocal rescaled
-            if ax.get_ylim() != (low, high):
-                rescaled = True
-                ax.set_ylim(low, high)
 
         # ---- futures OHLC bars
-        # Batched into three collections instead of ~3 artists per bar: at 600
-        # bars that is the difference between ~1.5s and ~0.2s per redraw.
         body_w: float = 0.62
         up_color: str = "#ff4b4b"
         down_color: str = "#4bffff"
@@ -6708,7 +5856,6 @@ class EntrySignalChart(QtWidgets.QWidget):
             base_y.append(prev_close)
             base_daily.append((r.get("atm") or 0.0) / 100.0 / (252 ** 0.5))
 
-        # Collections do not autoscale the view, so set the price range here.
         # 0σ は基準線なので範囲に含める。±0.5σ は「入れば描く」だけで、
         # そのために軸を広げることはしない（ローソクが潰れてしまうため）。
         lo_px: float = min(r["low"] for r in rows)
@@ -6717,7 +5864,7 @@ class EntrySignalChart(QtWidgets.QWidget):
             lo_px = min(lo_px, min(base_y))
             hi_px = max(hi_px, max(base_y))
         pad_px: float = (hi_px - lo_px) * 0.06 or 1.0
-        set_ylim(ax_fut, lo_px - pad_px, hi_px + pad_px)
+        fut_panel.y_range = (lo_px - pad_px, hi_px + pad_px)
 
         if base_x:
             # 前日終値が切り替わる足（セッションの切れ目）で線を切る。
@@ -6745,10 +5892,10 @@ class EntrySignalChart(QtWidgets.QWidget):
             )
             fut.annotate(
                 f"0σ {base_y[0]:.0f}", xy=(base_x[0], base_y[0]), xytext=(6, 0),
-                textcoords="offset points", color="#ffff00", fontsize=8,
+                color="#ffff00", fontsize=8,
                 va="center", ha="left", zorder=4,
             )
-            y_lo, y_hi = ax_fut.get_ylim()
+            y_lo, y_hi = fut_panel.y_range
 
             def sigma_axis_tag(price: float, tag_color: str) -> None:
                 """σの段の値段を右の目盛り列に出す（点数図と同じ札）。
@@ -6758,12 +5905,10 @@ class EntrySignalChart(QtWidgets.QWidget):
                     return
                 fut.annotate(
                     f"{price:,.0f}",
-                    xy=(1.0, price), xycoords=ax_fut.get_yaxis_transform(),
-                    xytext=(3, 0), textcoords="offset points",
-                    color=tag_color, fontsize=8, va="center", ha="left",
-                    bbox=dict(boxstyle="square,pad=0.2", fc="#101418",
-                              ec="none"),
-                    annotation_clip=False, zorder=5,
+                    xy=(1.0, price), xycoords=PgPanel.Y_AXIS,
+                    xytext=(3, 0), color=tag_color, fontsize=8, va="center", ha="left",
+                    bbox=dict(fc="#101418"),
+                zorder=5,
                 )
 
             # 値段は最新の足の段（右端で線が終わる高さ）
@@ -6791,7 +5936,7 @@ class EntrySignalChart(QtWidgets.QWidget):
                     fut.annotate(
                         f"{sign * mult:+.1f}σ {ys[anchor]:.0f}",
                         xy=(base_x[anchor], ys[anchor]), xytext=(6, 0),
-                        textcoords="offset points", color=color, fontsize=8,
+                        color=color, fontsize=8,
                         va="center", ha="left", zorder=4,
                     )
                     sigma_axis_tag(ys[-1], color)
@@ -6841,11 +5986,10 @@ class EntrySignalChart(QtWidgets.QWidget):
         # 軸の外なので、一番新しいローソクにかぶらない。
         fut.annotate(
             f"{last_price:,.0f}",
-            xy=(1.0, last_price), xycoords=ax_fut.get_yaxis_transform(),
-            xytext=(3, 0), textcoords="offset points",
-            ha="left", va="center", color="#101418", fontsize=9,
-            bbox=dict(boxstyle="square,pad=0.25", fc=last_color, ec="none"),
-            annotation_clip=False, zorder=6,
+            xy=(1.0, last_price), xycoords=PgPanel.Y_AXIS,
+            xytext=(3, 0), ha="left", va="center", color="#101418", fontsize=9,
+            bbox=dict(fc=last_color),
+                zorder=6,
         )
         # 現在値が 0σ（前日終値）から何σ離れているかを、現在値タグのすぐ上に
         # 出す（株価チャートの先物パネルと同じ）。色は＋なら赤、−なら水色。
@@ -6853,27 +5997,23 @@ class EntrySignalChart(QtWidgets.QWidget):
         if now_sigma is not None:
             fut.annotate(
                 f"{now_sigma:+.2f}",
-                xy=(1.0, last_price), xycoords=ax_fut.get_yaxis_transform(),
-                xytext=(3, 8), textcoords="offset points",
-                ha="left", va="bottom",
+                xy=(1.0, last_price), xycoords=PgPanel.Y_AXIS,
+                xytext=(3, 8), ha="left", va="bottom",
                 color=up_color if now_sigma >= 0 else down_color, fontsize=8,
-                bbox=dict(boxstyle="square,pad=0.2", fc="#101418", ec="none"),
-                annotation_clip=False, zorder=6.5,
+                bbox=dict(fc="#101418"),
+                zorder=6.5,
             )
 
         if not live:
-            ax_fut.set_ylabel("先物", color="#cccccc", fontsize=10)
-            ax_fut.tick_params(labelbottom=False, labelsize=9)
-            ax_fut.grid(True, axis="y", alpha=0.15)
+            fut_panel.set_label("先物")
             last = rows[-1]
-            ax_fut.set_title(
+            self.view.title.setText(
                 f"nk-{self.month_combo.currentText()}   "
                 f"{rows[0]['dt'].strftime('%m/%d %H:%M')} – {last['dt'].strftime('%H:%M')}   "
                 f"{self.interval_combo.currentText()}足 {n}本   "
                 f"{diff_label}IV（同一行使価格）"
                 + ("　（最大{}本のため古い側を省略）".format(self.max_bars_spin.value())
-                   if self._truncated else ""),
-                color="#dddddd", fontsize=11, loc="left", pad=4
+                   if self._truncated else "")
             )
 
         # ---- 前日比IVのパネル: 先物σと固定のVI。PUT / CALL は下のピン留め線
@@ -6914,7 +6054,7 @@ class EntrySignalChart(QtWidgets.QWidget):
         # IV推移 の線と同じ見た目（太さ・薄さ・黒で縁取った ×）。ここが違うと、
         # 同じ色を指定しても違う赤・青に見える。足の間隔が狭くて × がつながる
         # ときは、IV推移 の細かい足と同じく × なしではっきり描く。
-        marks_on: bool = ax_iv.get_window_extent().width / max(n, 1) >= 6.0
+        marks_on: bool = self.view.plot_width() / max(n, 1) >= 6.0
         mark_size: float = min(7.0, max(4.0, 7.0 * (60 / max(n, 1)) ** 0.5))
 
         def draw_iv_line(
@@ -6928,7 +6068,6 @@ class EntrySignalChart(QtWidgets.QWidget):
                 iv.plot(
                     xs, ys, linestyle="none", color=color,
                     marker="x", markersize=mark_size, markeredgewidth=1.6,
-                    path_effects=_CROSS_STROKE,
                     zorder=zorder + 0.05,
                 )
 
@@ -6977,8 +6116,8 @@ class EntrySignalChart(QtWidgets.QWidget):
                     abs(v),
                     [(i - body_w / 2, 0.0), (i + body_w / 2, 0.0),
                      (i + body_w / 2, v), (i - body_w / 2, v)],
-                    to_rgba(color, fill_alpha),
-                    to_rgba(color, 1.0),
+                    (color, fill_alpha),
+                    color,
                 ))
 
         if bars:
@@ -7042,12 +6181,12 @@ class EntrySignalChart(QtWidgets.QWidget):
             # the axes and were clipped by the window.
             iv.annotate(
                 "+0.5σ", xy=(sigma_x[0], sigma_up[0]), xytext=(6, 0),
-                textcoords="offset points", color="#dddddd", fontsize=8,
+                color="#dddddd", fontsize=8,
                 va="center", ha="left", zorder=4,
             )
             iv.annotate(
                 "-0.5σ", xy=(sigma_x[0], sigma_dn[0]), xytext=(6, 0),
-                textcoords="offset points", color="#dddddd", fontsize=8,
+                color="#dddddd", fontsize=8,
                 va="center", ha="left", zorder=4,
             )
 
@@ -7056,39 +6195,17 @@ class EntrySignalChart(QtWidgets.QWidget):
         iv.axhline(0, color="#aaaaaa", linewidth=1.5, linestyle="-", zorder=2.8)
 
         if not live:
-            ax_iv.set_axisbelow(True)       # grid stays under the bars
-            ax_iv.set_ylabel(f"{diff_label}IV", color="#cccccc", fontsize=10)
-            ax_iv.tick_params(labelbottom=False, labelright=True, labelsize=8)
-            ax_iv.grid(True, axis="y", alpha=0.12)
-            for spine in ("top", "left"):
-                ax_iv.spines[spine].set_visible(False)
-            iv.legend(
-                handles=[
-                    (
-                        Line2D([], [], color=c, linewidth=1.5, marker=".",
-                               markersize=3, label=lab)
-                        if k == "d_sigma_y" else
-                        Line2D([], [], color=c, linewidth=2.0,
-                               marker="x" if marks_on else "", markersize=5,
-                               markeredgewidth=1.6, label=lab)
-                    )
-                    if line_mode else
-                    Patch(facecolor=to_rgba(c, fill_alpha), edgecolor=c, label=lab)
-                    for k, c, lab in specs
-                ] + [
-                    Line2D([], [], color=c, linewidth=2.0, linestyle="--",
-                           marker="x" if marks_on else "", markersize=5,
-                           markeredgewidth=1.6, label=lab)
-                    for _k, c, lab in pin_specs
-                ],
-                loc="upper left", fontsize=8, framealpha=0.6, ncol=4,
-                handlelength=1.2, columnspacing=1.0,
-            )
+            iv_panel.set_label(f"{diff_label}IV")
+            mark: str = "×" if marks_on else ""
+            iv.legend([
+                ("■" if not line_mode else "━" if k == "d_sigma_y" else "━" + mark, c, lab)
+                for k, c, lab in specs
+            ] + [("╌╌" + mark, c, lab) for _k, c, lab in pin_specs])
 
         span: float = max((abs(v) for v in all_values), default=1.0) or 1.0
         lo_v: float = min(all_values, default=0.0)
         hi_v: float = max(all_values, default=0.0)
-        set_ylim(ax_iv, min(0.0, lo_v) - span * 0.12, hi_v + span * 0.18)
+        iv_panel.y_range = (min(0.0, lo_v) - span * 0.12, hi_v + span * 0.18)
 
         # ---- 先物の現在σ（株価チャートの iv_item と同じラベル）
         # 高さはσの値そのもの。PUT/CALL の前日比IVと同じ物差しに並ぶので、
@@ -7101,18 +6218,17 @@ class EntrySignalChart(QtWidgets.QWidget):
         if iv_sigma is not None and iv_sigma_y is not None:
             sigma_text: str = f"{iv_sigma:+.2f}"
             sigma_y: float = iv_sigma_y
-            iv_y0, iv_y1 = ax_iv.get_ylim()
+            iv_y0, iv_y1 = iv_panel.y_range
             if iv_sigma_y > iv_y1:
                 sigma_y, sigma_text = iv_y1, f"↑{sigma_text}"
             elif iv_sigma_y < iv_y0:
                 sigma_y, sigma_text = iv_y0, f"↓{sigma_text}"
             iv.annotate(
                 sigma_text,
-                xy=(1.0, sigma_y), xycoords=ax_iv.get_yaxis_transform(),
-                xytext=(3, 0), textcoords="offset points",
-                ha="left", va="center", color="#ffff00", fontsize=8,
-                bbox=dict(boxstyle="square,pad=0.2", fc="#101418", ec="none"),
-                annotation_clip=False, zorder=6,
+                xy=(1.0, sigma_y), xycoords=PgPanel.Y_AXIS,
+                xytext=(3, 0), ha="left", va="center", color="#ffff00", fontsize=8,
+                bbox=dict(fc="#101418"),
+                zorder=6,
             )
 
         # ---- 各系列の現在値（先物σのラベルと同じ、右の目盛りの外）
@@ -7124,7 +6240,7 @@ class EntrySignalChart(QtWidgets.QWidget):
             "d_pin_put": "P固", "d_pin_call": "C固",
             "d_pin_p2": "P15固", "d_pin_c2": "C08固",
         }
-        iv_y0, iv_y1 = ax_iv.get_ylim()
+        iv_y0, iv_y1 = iv_panel.y_range
         for value_key, color, _label in specs + pin_specs:
             if value_key == "d_sigma_y":
                 continue    # 先物σの札は上で出している（σの値で）
@@ -7139,17 +6255,16 @@ class EntrySignalChart(QtWidgets.QWidget):
                 label_y, text = iv_y0, f"↓{text}"
             iv.annotate(
                 text,
-                xy=(1.0, label_y), xycoords=ax_iv.get_yaxis_transform(),
-                xytext=(3, 0), textcoords="offset points",
-                ha="left", va="center", color=color, fontsize=8,
-                bbox=dict(boxstyle="square,pad=0.2", fc="#101418", ec="none"),
-                annotation_clip=False, zorder=6,
+                xy=(1.0, label_y), xycoords=PgPanel.Y_AXIS,
+                xytext=(3, 0), ha="left", va="center", color=color, fontsize=8,
+                bbox=dict(fc="#101418"),
+                zorder=6,
             )
 
         # ±1.0σ 以上の段は、Y軸に収まるときだけ足す（±0.5σ は上で軸に
         # 入れてあるので常に見える）。軸をこれらに合わせて広げることはしない。
         if sigma_x:
-            iv_lo, iv_hi = ax_iv.get_ylim()
+            iv_lo, iv_hi = iv_panel.y_range
             for mult in SIGMA_STEPS[1:]:
                 for sign in (1.0, -1.0):
                     ys = [
@@ -7165,8 +6280,7 @@ class EntrySignalChart(QtWidgets.QWidget):
                     )
                     iv.annotate(
                         f"{sign * mult:+.1f}σ", xy=(sigma_x[0], ys[0]),
-                        xytext=(6, 0), textcoords="offset points",
-                        color="#dddddd", fontsize=8, va="center", ha="left",
+                        xytext=(6, 0), color="#dddddd", fontsize=8, va="center", ha="left",
                         zorder=4,
                     )
 
@@ -7176,7 +6290,7 @@ class EntrySignalChart(QtWidgets.QWidget):
         # most two: the highest positive and the lowest negative, each in its
         # own series colour. Thinned to ~40 labels, dropped entirely once the
         # columns are too narrow for a number.
-        y0, y1 = ax_iv.get_ylim()
+        y0, y1 = iv_panel.y_range
         pad: float = (y1 - y0) * 0.012
         label_every: int = max(1, math.ceil(n / 40))
         if n <= 240:
@@ -7206,13 +6320,13 @@ class EntrySignalChart(QtWidgets.QWidget):
                     )
         if not specs and not pin_specs:
             iv.text(0.5, 0.5, "系列がすべて非表示です",
-                       transform=ax_iv.transAxes, ha="center", va="center",
+                       xycoords=PgPanel.AXES, ha="center", va="center",
                        color="#6b7280", fontsize=11)
 
         # ---- 約定枚数: 買い手が攻めた分を上、売り手が攻めた分を下に
         # 系列と色はIVパネルと同じで、重なりの描き方（塗りは半透明、短い棒を
         # 手前、枠線は全部の塗りの上）も揃えてある。
-        if ax_vol is not None:
+        if show_volume:
             vol_specs = [
                 (buy_key, sell_key, pin_colors[series], label)
                 for series, buy_key, sell_key, label in (
@@ -7235,8 +6349,8 @@ class EntrySignalChart(QtWidgets.QWidget):
                             abs(value),
                             [(i - body_w / 2, 0.0), (i + body_w / 2, 0.0),
                              (i + body_w / 2, value), (i - body_w / 2, value)],
-                            to_rgba(color, fill_alpha),
-                            to_rgba(color, 1.0),
+                            (color, fill_alpha),
+                            color,
                         ))
 
             if vol_bars:
@@ -7252,38 +6366,21 @@ class EntrySignalChart(QtWidgets.QWidget):
                     linewidths=1.2, zorder=2.5,
                 )
                 vol_span: float = max(abs(v) for v in vol_values) or 1.0
-                set_ylim(
-                    ax_vol,
+                vol_panel.y_range = (
                     min(vol_values + [0.0]) - vol_span * 0.15,
                     max(vol_values + [0.0]) + vol_span * 0.15,
                 )
             else:
-                set_ylim(ax_vol, -1.0, 1.0)
+                vol_panel.y_range = (-1.0, 1.0)
                 vol.text(
                     0.5, 0.5, "約定枚数の記録なし（記録開始後の足から表示されます）",
-                    transform=ax_vol.transAxes, ha="center", va="center",
+                    xycoords=PgPanel.AXES, ha="center", va="center",
                     color="#6b7280", fontsize=10,
                 )
 
             vol.axhline(0, color="#888888", linewidth=0.8, zorder=3)
             if not live:
-                ax_vol.set_axisbelow(True)
-                ax_vol.set_ylabel("約定枚数\n買↑/売↓", color="#cccccc", fontsize=9)
-                ax_vol.tick_params(labelbottom=False, labelright=True, labelsize=8)
-                ax_vol.grid(True, axis="y", alpha=0.12)
-                for spine in ("top", "left"):
-                    ax_vol.spines[spine].set_visible(False)
-
-        if not live:
-            # ---- time axis under the bottom panel
-            label_step: int = max(1, math.ceil(n / 14))
-            tick_ix: list[int] = [i for i in range(n) if i % label_step == 0 or i == n - 1]
-            ax_bottom.set_xticks(tick_ix)
-            ax_bottom.set_xticklabels(
-                [rows[i]["dt"].strftime("%H:%M") for i in tick_ix],
-                color="#9aa3ad", fontsize=8,
-            )
-            ax_bottom.tick_params(axis="x", labelbottom=True, colors="#9aa3ad", length=3)
+                vol_panel.set_label("約定枚数\n買↑/売↓")
 
         # ---- セッション開始（日中 08:45 / 夜間 17:00）の縦線
         # 株価チャートの市場時間線と同じグレーの破線。棒より後ろ（zorder）
@@ -7335,10 +6432,7 @@ class EntrySignalChart(QtWidgets.QWidget):
 
         for layer in layers:
             layer.end()
-        if not live:
-            ax_fut.set_xlim(-0.8, n - 0.2)
-            self._add_cursor_artists()
-
+        fut_panel.x_range = (-0.8, n - 0.2)
 
         # ---- status line: 最終更新の時刻だけ。前日比（基準日比）や先物のσの
         # 読み出しは出さない。前日IVが取れないときだけ、その旨を添える。
@@ -7353,52 +6447,8 @@ class EntrySignalChart(QtWidgets.QWidget):
             "最終更新: " + datetime.now().strftime("%H:%M:%S") + state
         )
 
-        if not live or rescaled or not self._painter.repaint():
-            self.canvas.draw()
-        else:
-            self._background = self._painter.image
-            self._blit_cursor()
-        # 図を作り直したのでカーソルも新品（非表示）になっている。ティック
-        # 更新のたびに消えないよう、最後の位置へ戻す。
+        self.view.finish([r["dt"] for r in rows], self._interval_minutes())
         self._restore_cursor()
-
-    def _add_cursor_artists(self) -> None:
-        """カーソルの線・値の札・読み出しの欄を作る。"""
-        # one hair-line per panel, moved by the mouse
-        for ax in self._panels:
-            line = ax.axvline(0, color="#dddddd", linewidth=0.8, alpha=0.55,
-                              visible=False, zorder=5, animated=True)
-            self._cursor_lines.append(line)
-
-        # Horizontal crosshair + value tag, per value panel. 判定 row has no
-        # meaningful y scale, so it is left out.
-        ax_fut = self._panels[0]
-        cursor_panels: list[tuple] = list(zip(self._panels, ("price", "iv", "vol")))
-        for ax, kind in cursor_panels:
-            hline = ax.axhline(
-                0, color="#dddddd", linewidth=0.8, alpha=0.55,
-                visible=False, zorder=5, animated=True,
-            )
-            tag = ax.text(
-                0, 0, "", color="#e8e8e8", fontsize=8.5, va="center", ha="left",
-                bbox=dict(boxstyle="round,pad=0.25", fc="#12161b",
-                          ec="#5a6068", alpha=0.94),
-                zorder=6, animated=True, visible=False,
-            )
-            self._cursor_hlines.append((ax, hline, kind))
-            self._cursor_tags.append(tag)
-
-        # …and the read-out that travels with it, like 株価チャート's cursor
-        # label: pinned to the top of the futures panel at the cursor's bar,
-        # flipping to the left of the line in the right fifth of the window.
-        self._cursor_box = ax_fut.text(
-            0, 0.985, "",
-            transform=ax_fut.get_xaxis_transform(),
-            fontsize=8.5, color="#e8e8e8", va="top", ha="left", linespacing=1.45,
-            bbox=dict(boxstyle="round,pad=0.4", fc="#12161b", ec="#5a6068", alpha=0.94),
-            zorder=6, animated=True,
-        )
-        self._cursor_box.set_visible(False)
 
 
 class PointFigureChart(QtWidgets.QWidget):
@@ -7428,6 +6478,13 @@ class PointFigureChart(QtWidgets.QWidget):
         ("vi_m1", "n225_vi_m1", "VI1限月固定", IVTimeSeriesChart.VI_M1_COLOR),
     )
 
+    # 限月ごとに持っておくもの（_switch_month）
+    _MONTH_STATE: tuple = (
+        "_points", "_sigma_base", "_sigma_daily",
+        "_folded", "_folded_points", "_folded_key", "_folded_count",
+        "_vi_moves", "_vi_moves_base",
+    )
+
     signal_tick: QtCore.Signal = QtCore.Signal(Event)
 
     def __init__(self, option_engine: OptionEngine, portfolio_name: str) -> None:
@@ -7437,35 +6494,32 @@ class PointFigureChart(QtWidgets.QWidget):
         self.portfolio_name: str = portfolio_name
         self.event_engine: EventEngine = option_engine.event_engine
 
-        self.fig: Figure = Figure(figsize=(14, 8))
-        self.canvas: FigureCanvas = FigureCanvas(self.fig)
+        self.view: PointPgView = PointPgView()
 
         self._columns: list[dict] = []      # 描いている列（build_columns の返り）
         # 読み込んだ1分足（時刻, 高値, 安値）。Tick更新のたびに30日ぶんを
         # 読み直すとDBだけで1.4秒かかるので、持ち続けて続きだけ足す。
         self._points: list = []
         self._points_key: tuple = ()
+        # ほかの限月のぶん。{(限月, 期間): _MONTH_STATE の中身}
+        self._months: dict[tuple, dict] = {}
+        # 読み込んだ足を畳んだ列と、どの並びを何本目まで積んだか（_update_columns）
+        self._folded: list[dict] = []
+        self._folded_points: list | None = None
+        self._folded_key: tuple = ()
+        self._folded_count: int = 0
         # σの段の基準。読んだ足のうち一番新しいものの前日終値と ATM日率IV。
         self._sigma_base: float = 0.0
         self._sigma_daily: float = 0.0
-        # 直前に描いた図の中身。変わっていなければ描き直さない。
-        self._signature: tuple = ()
-        self._price_line = None
-        self._price_tag = None
         self._box: float = 100.0            # 実際に描いた枠（カーソル表示用）
-        self._axes = None
-        self._vi_axes = None                # 日経VIを重ねる軸（twinx、目盛りは左）
-        self._vi_tags: dict = {}            # {"vi" / "vi_m1": 今の値の札}
         # 終わった列の移動分 {時刻: (日経VI, VI 1限月)} と、その基準の時刻
         self._vi_moves: dict[datetime, tuple[float, float]] = {}
         self._vi_moves_base: datetime | None = None
         self._tick_price: float = 0.0
         self._tick_vi: dict[str, float] = {"vi": 0.0, "vi_m1": 0.0}
         self._tick_dirty: bool = False
-        self._cursor_v = None
-        self._cursor_h = None
-        self._cursor_tag = None
-        self._background = None
+        # カーソルのある (列の始まりの時刻, 箱の番号)
+        self._cursor_at: tuple[datetime, int] | None = None
 
         self.init_ui()
         self._load_settings()
@@ -7623,15 +6677,14 @@ class PointFigureChart(QtWidgets.QWidget):
         vbox.addLayout(hbox)
         # 伸び代は図だけに渡す。これを付けないと、窓を縦に広げたぶんが
         # ツールバーの行に配られて、上に大きな空きができる。
-        vbox.addWidget(self.canvas, 1)
+        vbox.addWidget(self.view, 1)
         self.setLayout(vbox)
 
         self._live_timer: QtCore.QTimer = QtCore.QTimer(self)
         self._live_timer.timeout.connect(self._on_live_timer)
 
-        self.canvas.mpl_connect("motion_notify_event", self._on_mouse_move)
-        self.canvas.mpl_connect("axes_leave_event", self._on_mouse_leave)
-        self.canvas.mpl_connect("draw_event", self._on_draw)
+        self.view.mouse_moved.connect(self._on_mouse_move)
+        self.view.mouse_left.connect(self._hide_cursor)
 
         self.signal_tick.connect(self._process_tick_event)
         self.event_engine.register(EVENT_TICK, self.signal_tick.emit)
@@ -7745,8 +6798,8 @@ class PointFigureChart(QtWidgets.QWidget):
 
         30日ぶんの1分足はDBから読むだけで1.4秒かかる。Tick更新で毎秒これを
         走らせるとCPUを食い続けるので、一度読んだぶんは持ち続けて、2回目から
-        は「前回の最後より後」だけを読み足す（毎回ほぼ0本）。限月や期間を
-        変えたときだけ読み直す。
+        は「前回の最後より後」だけを読み足す（毎回ほぼ0本）。一度見た限月の
+        ぶんも持っておき、期間を変えたときだけ読み直す。
         """
         month: str = self.month_combo.currentText()
         if not month:
@@ -7755,20 +6808,21 @@ class PointFigureChart(QtWidgets.QWidget):
         end: datetime = datetime.now(DB_TZ)
         days: int = self.days_spin.value()
         start: datetime = end - timedelta(days=days)
-        database: BaseDatabase = get_database()
         key: tuple = (month, days)
+        if key != self._points_key:
+            self._switch_month(key)
 
-        if key != self._points_key or not self._points:
-            self._points_key = key
+        if not self._points:
             query_start: datetime = start
             self._points = []
             self._sigma_base = self._sigma_daily = 0.0
         else:
             query_start = self._points[-1][0] + timedelta(seconds=1)
 
-        bars: list[BarData] = database.load_bar_data(
-            symbol=f"nk-{month}", exchange=Exchange.JPX,
-            interval=Interval.MINUTE, start=query_start, end=end,
+        bars: list = _load_futures_minutes(
+            f"nk-{month}", query_start, end,
+            ("high_price", "low_price", "pre_close", "atm_iv",
+             *(line[1] for line in self._VI_LINES)),
         )
         for bar in bars:
             if bar.high_price and bar.low_price:
@@ -7795,6 +6849,26 @@ class PointFigureChart(QtWidgets.QWidget):
             return self._points + [(end, self._tick_price, self._tick_price, *vis)]
         return self._points
 
+    def _switch_month(self, key: tuple) -> None:
+        """いまの限月の足と列をしまい、key（限月, 期間）のものを出す。"""
+        names: tuple = self._MONTH_STATE
+        if self._points_key and self._points_key[1] == key[1]:
+            self._months[self._points_key] = {name: getattr(self, name) for name in names}
+        else:
+            self._months.clear()        # 期間が変わった
+        state: dict = self._months.pop(key, None) or {
+            "_points": [], "_sigma_base": 0.0, "_sigma_daily": 0.0,
+            "_folded": [], "_folded_points": None, "_folded_key": (), "_folded_count": 0,
+            "_vi_moves": {}, "_vi_moves_base": None,
+        }
+        for name in names:
+            setattr(self, name, state[name])
+        if self._points_key and self._points_key[0] != key[0]:
+            # 前の限月のティックの値段で箱を積まない（次のティックが来るまでは足だけ）
+            self._tick_price = 0.0
+            self._tick_vi = {line[0]: 0.0 for line in self._VI_LINES}
+        self._points_key = key
+
     @staticmethod
     def build_columns(points: list, box: float, reversal: int) -> list:
         """値動きを点数図の列に畳む。
@@ -7811,14 +6885,21 @@ class PointFigureChart(QtWidgets.QWidget):
         "vi_m1_start" / "vi_m1_end" に入る。"…_dt" はその値の時刻。ここでは
         元のVIのままで、先物の移動分は _apply_vi_fix で引く。
         """
-        if not points or box <= 0:
-            return []
+        columns: list = []
+        PointFigureChart._fold(columns, points, box, reversal)
+        # 1箱も積めなかった列は図にならないので落とす
+        return [c for c in columns if c["top"] >= c["bottom"]]
+
+    @staticmethod
+    def _fold(columns: list, points: list, box: float, reversal: int) -> None:
+        """columns の続きに points を積む（columns を書き換える）。"""
+        if box <= 0:
+            return
 
         def index(price: float) -> int:
             return int(math.floor(price / box))
 
-        columns: list = []
-        current: dict | None = None
+        current: dict | None = columns[-1] if columns else None
 
         for dt, high, low, *rest in points:
             vis: dict[str, float] = {
@@ -7870,7 +6951,26 @@ class PointFigureChart(QtWidgets.QWidget):
                         current[f"{vi_key}_start"] = vi
                         current[f"{vi_key}_start_dt"] = dt
 
-        # 1箱も積めなかった列は図にならないので落とす
+    def _update_columns(self, points: list, box: float, reversal: int) -> list:
+        """build_columns と同じ列を、前回の続きから作る。
+
+        30日ぶんを毎回畳むと0.1秒近くかかる。読み込んだ足（self._points）の列は
+        持ち続け、増えた足だけを積む。最後のティックは次の更新で置き換わるので、
+        写しの方に積む。足の並びが作り直されたとき（古い足が期間から外れた・限月や
+        期間を変えた）は、始まりが変わって列も変わり得るので最初から畳む。
+        """
+        key: tuple = (box, reversal)
+        if self._folded_points is not self._points or key != self._folded_key:
+            self._folded_points = self._points
+            self._folded_key = key
+            self._folded = []
+            self._folded_count = 0
+        self._fold(self._folded, self._points[self._folded_count:], box, reversal)
+        self._folded_count = len(self._points)
+
+        # _apply_vi_fix がVIを書き換えるので、いつも写しを返す
+        columns: list = [dict(c) for c in self._folded]
+        self._fold(columns, points[len(self._points):], box, reversal)
         return [c for c in columns if c["top"] >= c["bottom"]]
 
     def _apply_vi_fix(self, columns: list) -> None:
@@ -7964,7 +7064,7 @@ class PointFigureChart(QtWidgets.QWidget):
         box: float = float(self.box_spin.value())
         reversal: int = self.reversal_spin.value()
         points = self.load_prices()
-        columns = self.build_columns(points, box, reversal)
+        columns = self._update_columns(points, box, reversal)
         truncated: bool = len(columns) > self.MAX_COLUMNS
         if truncated:
             columns = columns[-self.MAX_COLUMNS:]
@@ -7972,26 +7072,6 @@ class PointFigureChart(QtWidgets.QWidget):
         self._columns = columns
         self._box = box
 
-        # 図を1枚描くのに0.3秒かかる。ティックが来ても箱が増えないことの方が
-        # 多いので、並びが前と同じなら描き直さず、現在値だけ差し替える。
-        signature: tuple = (
-            box, reversal, truncated, len(columns),
-            tuple((c["up"], c["top"], c["bottom"]) for c in columns[-2:]),
-            self.date_check.isChecked(), self.week_check.isChecked(),
-            self.trend_check.isChecked(),
-            self.sigma_check.isChecked(), self._sigma_base, self._sigma_daily,
-            # 日経VIの線は一番右の点だけが動く。細かい揺れで毎回0.3秒の
-            # 描き直しをしないよう 0.1 刻みで見る（札は別に毎回貼り替える）。
-            self.vi_check.isChecked(), self.vi_m1_check.isChecked(),
-            round(columns[-1]["vi_end"], 1) if columns else 0.0,
-            round(columns[-1]["vi_m1_end"], 1) if columns else 0.0,
-        )
-        if columns and signature == self._signature and self._price_line is not None:
-            self._update_price_overlay(columns[-1], box)
-            self._update_status(columns[-1], box, reversal)
-            return
-
-        self._signature = signature
         self._draw(columns, box, reversal, truncated)
 
     def _current_price(self, last_column: dict, box: float) -> float:
@@ -8021,81 +7101,29 @@ class PointFigureChart(QtWidgets.QWidget):
             f"転換価格 {trigger:,.0f}円（{trigger - price:+,.0f}円）"
         )
 
-    def _update_price_overlay(self, last_column: dict, box: float) -> None:
-        """現在値の線とタグだけを置き直して、図の上に重ねる。
-
-        この2つは animated にしてあるので通常の描画には入らない。カーソルと
-        同じ仕掛けで、キャッシュした図の上に貼り付けるだけで済む。
-        """
-        if self._price_line is None or self._axes is None:
-            return
-        price: float = self._current_price(last_column, box)
-        color: str = "#ff4b4b" if last_column["up"] else "#4bffff"
-        self._price_line.set_ydata([price / box, price / box])
-        self._price_line.set_color(color)
-        self._price_tag.set_text(f"{price:,.0f}")
-        self._price_tag.xy = (1.0, price / box)
-        self._price_tag.get_bbox_patch().set_facecolor(color)
-        for vi_key, tag in self._vi_tags.items():
-            vi: float = last_column[f"{vi_key}_end"]    # ティックの値まで入っている
-            if vi:
-                tag.set_text(f"{vi:.2f}")
-                tag.xy = (tag.xy[0], vi)
-        self._spread_vi_tags()
-        self._blit_overlay()
-
     def _draw(
         self, columns: list, box: float, reversal: int, truncated: bool
     ) -> None:
-        self.fig.clear()
-        self._cursor_v = self._cursor_h = self._cursor_tag = None
-        self._price_line = self._price_tag = None
-        self._vi_axes = None
-        self._vi_tags = {}
-        self._background = None
-
-        w_px: float = max(1.0, self.fig.get_size_inches()[0] * self.fig.dpi)
-        h_px: float = max(1.0, self.fig.get_size_inches()[1] * self.fig.dpi)
-        # VIは同じ図に重ね、目盛りは左に出す。1点も無い線は出さない。
-        vi_on: dict[str, bool] = {
-            "vi": self.vi_check.isChecked(), "vi_m1": self.vi_m1_check.isChecked(),
-        }
-        vi_lines: list[tuple] = [
-            line for line in self._VI_LINES
-            if vi_on[line[0]] and any(c[f"{line[0]}_end"] for c in columns)
-        ]
-        show_vi: bool = bool(vi_lines)
-        left: float = min(0.08, 52.0 / w_px) if show_vi else min(0.04, 12.0 / w_px)
-        bottom_m: float = min(0.10, 30.0 / h_px)
-        ax = self.fig.add_axes([
-            left, bottom_m,
-            1.0 - left - min(0.13, 80.0 / w_px),
-            1.0 - bottom_m - min(0.10, 30.0 / h_px),
-        ])
-        self._axes = ax
-        ax.set_facecolor("#000000")
-
+        view: PointPgView = self.view
         if not columns:
-            ax.text(0.5, 0.5, "データがありません", ha="center", va="center",
-                    color="#888888", fontsize=12, transform=ax.transAxes)
-            ax.set_xticks([])
-            ax.set_yticks([])
+            self._cursor_at = None
+            view.show_message("データがありません")
             self.status_label.setText("データなし")
-            self.canvas.draw()
             return
 
-        top: int = max(c["top"] for c in columns)
-        bottom: int = min(c["bottom"] for c in columns)
+        panel: PgPanel = view.panel
+        layer: PointLayer = panel.layer
         n: int = len(columns)
+        # 印は箱の真ん中（箱番号 + 0.5）に描く。余白もそれに合わせる。
+        y_lo: float = min(c["bottom"] for c in columns) - 1.0
+        y_hi: float = max(c["top"] for c in columns) + 2.0
+        panel.x_range = (-1.0, n + 1.0)
+        panel.y_range = (y_lo, y_hi)
+        view.price_axis.set_box(box)
 
         up_color: str = "#ff4b4b"
         down_color: str = "#4bffff"
-
-        ax.set_xlim(-1.0, n + 1.0)
-        # 印は箱の真ん中（箱番号 + 0.5）に描く。余白もそれに合わせる。
-        ax.set_ylim(bottom - 1.0, top + 2.0)
-        ax.grid(True, axis="y", alpha=0.10)
-        ax.set_axisbelow(True)
+        layer.begin()
 
         # ---- 日付の印を置く箱（新しい日に入った最初の1箱）
         date_marks: dict = {}
@@ -8120,51 +7148,25 @@ class PointFigureChart(QtWidgets.QWidget):
                 day = c["start"].date()
                 week = day - timedelta(days=day.weekday())
                 if prev_week is not None and week != prev_week:
-                    ax.axvline(
+                    layer.axvline(
                         i - 0.5, color="#8899aa", linewidth=0.9,
                         linestyle=":", alpha=0.7, zorder=1.5,
                     )
-                    ax.annotate(
-                        f"{week:%m/%d}〜",
-                        xy=(i - 0.5, 1.0), xycoords=ax.get_xaxis_transform(),
-                        xytext=(3, -3), textcoords="offset points",
-                        color="#8899aa", fontsize=7.5, va="top", ha="left",
-                        zorder=4,
+                    layer.annotate(
+                        f"{week:%m/%d}〜", (i - 0.5, 0.0), xycoords=PgPanel.TOP,
+                        xytext=(3, -3), color="#8899aa", fontsize=7.5,
+                        va="top", ha="left", zorder=4,
                     )
                 prev_week = week
 
         # ---- × と ○
-        # 文字で描くと列が増えたときに重くなるので、× は2本の線をまとめて、
-        # ○ は円として置く。
-        x_segments: list = []
-        o_centers: list = []
-        r: float = 0.34
-        for i, c in enumerate(columns):
-            for row in range(c["bottom"], c["top"] + 1):
-                if (i, row) in date_marks:
-                    continue
-                mid: float = row + 0.5          # 箱の真ん中の高さ
-                if c["up"]:
-                    x_segments.append([(i - r, mid - r), (i + r, mid + r)])
-                    x_segments.append([(i - r, mid + r), (i + r, mid - r)])
-                else:
-                    o_centers.append((i, mid))
-
-        if x_segments:
-            ax.add_collection(LineCollection(
-                x_segments, colors=up_color, linewidths=1.3, zorder=3,
-            ))
-        if o_centers:
-            # 1つずつ Circle を足すと数百個の artist になって描画が遅い。
-            # 大きさを値の単位で持てる EllipseCollection で1つにまとめる。
-            ax.add_collection(EllipseCollection(
-                widths=r * 2, heights=r * 2, angles=0, units="xy",
-                offsets=o_centers, offset_transform=ax.transData,
-                facecolors="none", edgecolors=down_color, linewidths=1.3,
-                zorder=3,
-            ))
+        for up, color in ((True, up_color), (False, down_color)):
+            layer.boxes([
+                (i, row) for i, c in enumerate(columns) if c["up"] == up
+                for row in range(c["bottom"], c["top"] + 1) if (i, row) not in date_marks
+            ], up, color)
         for (i, row), text in date_marks.items():
-            ax.text(
+            layer.text(
                 i, row + 0.5, text, ha="center", va="center", fontsize=7.5,
                 color="#ffff00", zorder=4,
             )
@@ -8173,7 +7175,6 @@ class PointFigureChart(QtWidgets.QWidget):
         # 点数図には時間の軸が無いので、足ごとの階段ではなく1組の横線。
         # 軸に入る段だけを描く（σに合わせてY軸を広げると箱が潰れるため）。
         if self.sigma_check.isChecked() and self._sigma_base and self._sigma_daily:
-            y_lo, y_hi = ax.get_ylim()
             base: float = self._sigma_base
             levels: list = [("0σ", base, "#ffff00")]
             for mult in SIGMA_STEPS:
@@ -8187,28 +7188,22 @@ class PointFigureChart(QtWidgets.QWidget):
                 y: float = price / box
                 if not (y_lo <= y <= y_hi):
                     continue            # 軸の外 → 描かない（軸は広げない）
-                ax.axhline(
+                layer.axhline(
                     y, color=color, linewidth=0.9, linestyle="--",
                     alpha=0.55 if text != "0σ" else 0.8, zorder=1.5,
                 )
                 # 段の名前は左（チャートの内側）。右端は最新の列が並ぶので、
                 # そこに文字を置くと箱に被る。
-                ax.annotate(
-                    text,
-                    xy=(0.0, y), xycoords=ax.get_yaxis_transform(),
-                    xytext=(6, 0), textcoords="offset points",
+                layer.annotate(
+                    text, (0.0, y), xycoords=PgPanel.LEFT, xytext=(6, 0),
                     color=color, fontsize=8, va="center", ha="left", zorder=4,
                 )
-                # 値段は右の目盛り列（軸の外）。裏の目盛りの数字と重なるので
-                # 地色を敷いて隠す。現在値のタグとは逆で、地が暗く字が段の色。
-                ax.annotate(
-                    f"{price:,.0f}",
-                    xy=(1.0, y), xycoords=ax.get_yaxis_transform(),
-                    xytext=(3, 0), textcoords="offset points",
+                # 値段は右の目盛り列（軸の外）。現在値のタグとは逆で、地が暗く
+                # 字が段の色。
+                layer.annotate(
+                    f"{price:,.0f}", (0.0, y), xycoords=PgPanel.Y_AXIS, xytext=(3, 0),
                     color=color, fontsize=8, va="center", ha="left",
-                    bbox=dict(boxstyle="square,pad=0.2", fc="#101418",
-                              ec="none"),
-                    annotation_clip=False, zorder=4,
+                    bbox=dict(fc="#101418"), zorder=4,
                 )
 
         # ---- 45度線
@@ -8216,196 +7211,104 @@ class PointFigureChart(QtWidgets.QWidget):
             for start_ix, level, end_ix, up in self.trend_lines(columns):
                 span: int = end_ix - start_ix
                 end_y: int = level + span if up else level - span
-                ax.plot(
+                layer.plot(
                     [start_ix, end_ix], [level + 0.5, end_y + 0.5],
                     color="#ffaa33" if up else "#cc66ff",
                     linewidth=1.2, linestyle="--", alpha=0.9, zorder=2,
                 )
 
+        self._draw_vi(columns)
+
         # ---- 現在値
-        # ティックごとに動くので animated にして、図とは別に貼り替える。
         last_column = columns[-1]
         last_price: float = self._current_price(last_column, box)
         last_color: str = up_color if last_column["up"] else down_color
-        self._price_line = ax.axhline(
-            last_price / box, color=last_color, linewidth=0.9, alpha=0.9,
-            animated=True, zorder=2.5,
+        layer.axhline(
+            last_price / box, color=last_color, linewidth=0.9, alpha=0.9, zorder=5.5)
+        layer.annotate(
+            f"{last_price:,.0f}", (0.0, last_price / box), xycoords=PgPanel.Y_AXIS,
+            xytext=(3, 0), ha="left", va="center", color="#101418", fontsize=9,
+            bbox=dict(fc=last_color), zorder=6,
         )
-        self._price_tag = ax.annotate(
-            f"{last_price:,.0f}",
-            xy=(1.0, last_price / box), xycoords=ax.get_yaxis_transform(),
-            xytext=(3, 0), textcoords="offset points",
-            ha="left", va="center", color="#101418", fontsize=9,
-            bbox=dict(boxstyle="square,pad=0.25", fc=last_color, ec="none"),
-            annotation_clip=False, animated=True, zorder=6,
-        )
+        layer.end()
 
-        # ---- 軸。Yは箱の番号だが、読むのは値段なので値段で振る。
-        ax.yaxis.tick_right()
-        ax.yaxis.set_label_position("right")
-        ax.set_ylabel("先物", color="#cccccc", fontsize=10)
-        # 目盛りは1,000円刻み。Yの単位は箱の番号なので、1,000円＝1000/枠 箱。
-        # 値幅が広くて数字が潰れるときだけ粗くする。
-        for yen in (1000, 2000, 5000, 10000, 20000, 50000):
-            if (top - bottom + 3) * box / yen <= 45:
-                break
-        ax.yaxis.set_major_locator(
-            matplotlib.ticker.MultipleLocator(yen / box)
-        )
-        ax.yaxis.set_major_formatter(
-            matplotlib.ticker.FuncFormatter(lambda v, _p: f"{v * box:,.0f}")
-        )
-        ax.tick_params(labelsize=8, labelright=True, labelleft=False)
-        ax.set_xticks([])
-        for spine in ("top", "left"):
-            ax.spines[spine].set_visible(False)
-
-        if show_vi:
-            self._vi_axes = ax.twinx()
-            # twinx は元の軸の目盛りを左へ移すので、先物の値段を右に戻す
-            ax.yaxis.tick_right()
-            ax.tick_params(labelright=True, labelleft=False, left=False)
-            self._draw_vi(self._vi_axes, columns, vi_lines)
-
-        ax.set_title(
-            f"nk-{self.month_combo.currentText()}   枠 {box:,.0f}円 × 転換 {reversal}枠"
-            f"   {n}列" + ("（古い列は省略）" if truncated else ""),
-            loc="left", fontsize=9, color="#cccccc", pad=6,
-        )
-
+        month: str = self.month_combo.currentText()
+        view.title.setText(
+            f"nk-{month}   枠 {box:,.0f}円 × 転換 {reversal}枠"
+            f"   {n}列" + ("（古い列は省略）" if truncated else ""))
+        view.show_graph()
+        view.finish(
+            [c["start"] for c in columns], (month, box, reversal, self.days_spin.value()))
         self._update_status(last_column, box, reversal)
+        self._show_cursor()
 
-        self.canvas.draw()
-        self._blit_overlay()        # 現在値は animated なので別に重ねる
-
-    def _draw_vi(self, vi_ax, columns: list, vi_lines: list) -> None:
+    def _draw_vi(self, columns: list) -> None:
         """列ごとのVI（その列の終わりの値）を、同じ図に重ねて描く。
 
-        vi_lines は描く線（_VI_LINES のうち表示中のもの）。vi_ax は先物の図の
-        twinx で、X は同じ列の番号、Y だけVIの目盛り（左側、2本で共用）。
-        VIが無い列は線を切る。見た目は IV推移 のVIの線と同じ（少し薄い実線＋
-        黒で縁取った ×）。列の間隔が狭くて × がつながるときは × なしで描く。
-        今の値は左の目盛り列に札で出す（ティックで貼り替える）。
+        VIは箱の高さに直して描き、目盛りは左の軸に出す（2本で共用）。VIが無い列は
+        線を切る。見た目は IV推移 のVIの線と同じ（少し薄い実線＋黒で縁取った ×）。
+        列の間隔が狭くて × がつながるときは × なしで描く。今の値は左の目盛り列に
+        札で出す。1点も無い線は出さない。
         """
-        xs: list = list(range(len(columns)))
-        valid: list = []
-        n: int = max(len(columns), 1)
-        marks_on: bool = vi_ax.get_window_extent().width / n >= 6.0
-        mark_size: float = min(7.0, max(4.0, 7.0 * (60 / n) ** 0.5))
-        for key, _field, label, color in vi_lines:
-            ys: list = [c[f"{key}_end"] or float("nan") for c in columns]
-            vi_ax.plot(
-                xs, ys, color=color, linewidth=2.0 if marks_on else 1.4,
-                alpha=0.7 if marks_on else 0.95, zorder=2, label=label,
-            )
-            if marks_on:
-                vi_ax.plot(
-                    xs, ys, linestyle="none", color=color,
-                    marker="x", markersize=mark_size, markeredgewidth=1.6,
-                    path_effects=[withStroke(linewidth=3.6, foreground="#000000")],
-                    zorder=2.05,
-                )
-            line_valid: list = [v for v in ys if v == v]
-            valid += line_valid
-            last_vi: float = line_valid[-1]
-            self._vi_tags[key] = vi_ax.annotate(
-                f"{last_vi:.2f}",
-                xy=(0.0, last_vi), xycoords=vi_ax.get_yaxis_transform(),
-                xytext=(-3, 0), textcoords="offset points",
-                ha="right", va="center", color="#101418", fontsize=8.5,
-                bbox=dict(boxstyle="square,pad=0.25", fc=color, ec="none"),
-                annotation_clip=False, animated=True, zorder=6,
-            )
+        view: PointPgView = self.view
+        shown: dict[str, bool] = {
+            "vi": self.vi_check.isChecked(), "vi_m1": self.vi_m1_check.isChecked(),
+        }
+        lines: list[tuple] = []         # (名前, 色, 列ごとの値)
+        for key, _field, label, color in self._VI_LINES:
+            values: list = [c[f"{key}_end"] or float("nan") for c in columns]
+            if shown[key] and any(v == v for v in values):
+                lines.append((label, color, values))
+        if not lines:
+            view.set_vi([], None)
+            return
 
+        valid: list = [v for _label, _color, values in lines for v in values if v == v]
         lo, hi = min(valid), max(valid)
         pad: float = max(0.5, (hi - lo) * 0.08)
-        vi_ax.set_ylim(lo - pad, hi + pad)
-        self._spread_vi_tags()
+        y_lo, y_hi = view.panel.y_range
+        slope: float = (hi - lo + pad * 2) / (y_hi - y_lo)
+        vi_base: float = lo - pad - y_lo * slope
+        view.set_vi([line[:2] for line in lines], (vi_base, slope))
 
-        # 目盛りは左（右は先物の値段）。色は先頭の線に合わせる
-        axis_color: str = vi_lines[0][3]
-        vi_ax.yaxis.tick_left()
-        vi_ax.yaxis.set_label_position("left")
-        vi_ax.set_ylabel(
-            "・".join(line[2] for line in vi_lines), color=axis_color, fontsize=10
-        )
-        vi_ax.yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(8))
-        vi_ax.tick_params(
-            labelsize=8, labelleft=True, labelright=False,
-            colors=axis_color, right=False,
-        )
-        vi_ax.set_xticks([])
-        for spine in ("top", "right"):
-            vi_ax.spines[spine].set_visible(False)
-        vi_ax.spines["left"].set_color(axis_color)
-        vi_ax.spines["left"].set_alpha(0.5)
-
-    def _spread_vi_tags(self) -> None:
-        """2つのVIの札が重なるほど近いとき、上下に離して両方読めるようにする。"""
-        tags: list = sorted(self._vi_tags.values(), key=lambda tag: tag.xy[1])
-        for tag in tags:
-            tag.set_position((-3, 0))
-        if len(tags) < 2 or self._vi_axes is None:
-            return
-        low, high = tags
-        to_px = self._vi_axes.transData.transform
-        gap_pt: float = (
-            to_px((0, high.xy[1]))[1] - to_px((0, low.xy[1]))[1]
-        ) * 72.0 / self.fig.dpi
-        need: float = 14.0                      # 札1つの高さ（pt）
-        if gap_pt < need:
-            shift: float = (need - gap_pt) / 2
-            low.set_position((-3, -shift))
-            high.set_position((-3, shift))
+        n: int = len(columns)
+        marks_on: bool = view.plot_width() / n >= 6.0
+        tags: list[tuple[float, str]] = []
+        for _label, color, values in lines:
+            ys: list = [(v - vi_base) / slope for v in values]
+            view.panel.layer.plot(
+                range(n), ys, color=color, linewidth=2.0 if marks_on else 1.4,
+                alpha=0.7 if marks_on else 0.95, zorder=5,
+            )
+            if marks_on:
+                view.panel.layer.plot(
+                    range(n), ys, linestyle="none", color=color, marker="x",
+                    markersize=min(7.0, max(4.0, 7.0 * (60 / n) ** 0.5)),
+                    markeredgewidth=1.6, zorder=5.05,
+                )
+            tags.append((next(v for v in reversed(values) if v == v), color))
+        view.vi_axis.set_tags(tags)
 
     # -------------------------------------------------------------- カーソル
-    def _on_draw(self, _event) -> None:
-        try:
-            self._background = self.canvas.copy_from_bbox(self.fig.bbox)
-        except Exception:
-            self._background = None
-            return
-        # 窓の大きさを変えたときなど、こちらが頼んでいない描き直しでも
-        # 現在値が消えないように貼り直す。描画の最中なので一拍おく。
-        QtCore.QTimer.singleShot(0, self._blit_overlay)
-
-    def _init_cursor(self, ax) -> None:
-        self._cursor_v = ax.axvline(
-            0, color="#888888", linewidth=0.8, animated=True, zorder=7)
-        self._cursor_h = ax.axhline(
-            0, color="#888888", linewidth=0.8, animated=True, zorder=7)
-        self._cursor_tag = ax.text(
-            0, 0, "", fontsize=8.5, color="#e8e8e8", va="top", ha="left",
-            linespacing=1.4,
-            bbox=dict(boxstyle="round,pad=0.35", fc="#12161b", ec="#5a6068",
-                      alpha=0.94),
-            animated=True, zorder=8,
-        )
-        for artist in (self._cursor_v, self._cursor_h, self._cursor_tag):
-            artist.set_visible(False)
-
     def _on_mouse_move(self, event) -> None:
-        ax = self._axes
-        if (
-            ax is None or not self.cursor_check.isChecked()
-            or event.inaxes is None
-            or event.inaxes not in (ax, self._vi_axes)
-            or not self._columns
-        ):
+        if not self.cursor_check.isChecked() or not self._columns:
             return
-        # 日経VIを重ねている（twinx）と、イベントは上に載った日経VIの軸に
-        # 来て ydata も日経VIの単位になる。先物の図の座標に引き直す。
-        xdata, ydata = ax.transData.inverted().transform((event.x, event.y))
-        if self._cursor_v is None:
-            self._init_cursor(ax)
+        ix: int = max(0, min(len(self._columns) - 1, int(round(event.xdata))))
+        self._cursor_at = (self._columns[ix]["start"], int(math.floor(event.ydata)))
+        self._show_cursor()
 
-        ix: int = max(0, min(len(self._columns) - 1, int(round(xdata))))
+    def _show_cursor(self) -> None:
+        """カーソルの列の値を出す。更新で列が増えても、同じ列に置き続ける。"""
+        if self._cursor_at is None:
+            return
+        start, row = self._cursor_at
+        ix: int | None = next(
+            (i for i, c in enumerate(self._columns) if c["start"] == start), None)
+        if ix is None:
+            self._hide_cursor()
+            return
         column = self._columns[ix]
         box: float = self._box
-        row: int = int(math.floor(ydata))      # その高さが入る箱
-
-        self._cursor_v.set_xdata([ix, ix])
-        self._cursor_h.set_ydata([row + 0.5, row + 0.5])
         lines: list = [
             f"{column['start']:%m/%d %H:%M} 〜 {column['end']:%m/%d %H:%M}",
             f"{'×（上げ）' if column['up'] else '○（下げ）'} "
@@ -8420,40 +7323,11 @@ class PointFigureChart(QtWidgets.QWidget):
                 lines.append(
                     f"{label}  {vi_start:.2f} → {vi_end:.2f}（{vi_end - vi_start:+.2f}）"
                 )
-        x0, x1 = ax.get_xlim()
-        on_right: bool = xdata > x0 + (x1 - x0) * 0.8
-        self._cursor_tag.set_ha("right" if on_right else "left")
-        self._cursor_tag.set_position((
-            ix + (-0.6 if on_right else 0.6), ax.get_ylim()[1] - 0.4
-        ))
-        self._cursor_tag.set_text("\n".join(lines))
-        for artist in (self._cursor_v, self._cursor_h, self._cursor_tag):
-            artist.set_visible(True)
-        self._blit_overlay()
-
-    def _on_mouse_leave(self, _event) -> None:
-        self._hide_cursor()
+        self.view.set_cursor(ix, row, "\n".join(lines))
 
     def _hide_cursor(self) -> None:
-        if self._cursor_v is None:
-            return
-        for artist in (self._cursor_v, self._cursor_h, self._cursor_tag):
-            artist.set_visible(False)
-        self._blit_overlay()
-
-    def _blit_overlay(self) -> None:
-        """図はそのままに、現在値とカーソルだけを上に貼り直す。"""
-        if self._background is None or self._axes is None:
-            self.canvas.draw_idle()
-            return
-        self.canvas.restore_region(self._background)
-        for artist in (
-            self._price_line, self._price_tag, *self._vi_tags.values(),
-            self._cursor_v, self._cursor_h, self._cursor_tag,
-        ):
-            if artist is not None and artist.get_visible():
-                artist.axes.draw_artist(artist)     # 日経VIの札は twinx の上
-        self.canvas.blit(self.fig.bbox)
+        self._cursor_at = None
+        self.view.hide_cursor()
 
 
 class SimSetBorderDelegate(QtWidgets.QStyledItemDelegate):
@@ -8491,27 +7365,6 @@ class SimSetBorderDelegate(QtWidgets.QStyledItemDelegate):
         if index.column() == self.last_column:
             painter.drawLine(rect.topRight(), rect.bottomRight())
         painter.restore()
-
-
-class SigmaGapLocator(matplotlib.ticker.AutoLocator):
-    """ふつうの目盛りから、σの段の数値と重なるものを抜く（IV推移のY軸用）。
-
-    重なりはピクセルで決まるので、窓の大きさが変わっても描くたびに測り直す。
-    """
-
-    MIN_GAP_PT: float = 10.0        # 8pt の数字が上下に重ならない間隔
-
-    def __init__(self, levels: list[float]) -> None:
-        super().__init__()
-        self.levels: list[float] = levels
-
-    def __call__(self) -> list[float]:
-        ticks = super().__call__()
-        axes = self.axis.axes
-        lo, hi = axes.get_ylim()
-        height_pt: float = axes.bbox.height * 72.0 / axes.figure.dpi
-        gap: float = self.MIN_GAP_PT * abs(hi - lo) / max(height_pt, 1.0)
-        return [v for v in ticks if all(abs(v - y) >= gap for y in self.levels)]
 
 
 class PayoffDiagramChart(QtWidgets.QWidget):
@@ -8553,7 +7406,6 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self._iv_hist_vi_memo: dict[bytes, dict[bytes, float]] = {}
         # 損益タブの題名（損益 Δ… IV差）。IV推移タブの図の上にも同じものを出す。
         self._pnl_title: str = ""
-        self._iv_hist_title = None
         self._iv_hist_times: list[datetime] = []
         self._iv_hist_series: list[dict] = []
         self._iv_hist_up: list[bool] = []
@@ -8564,8 +7416,6 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         # 鍵は（先物, 足の終わりの時刻）。
         self._iv_hist_live_ohlc: dict[tuple, list[float]] = {}
         self._iv_hist_now_dt: datetime | None = None
-        self._iv_hist_drawn: float = 0.0        # 最後に描いた時刻（monotonic）
-        self._iv_hist_vline: list = []
         self._iv_hist_label_key: tuple | None = None    # 値の欄の高さを決めた条件
         # カーソルを置いた時刻。ライブの描き直しをまたいで縦線とラベルを残し、
         # マウスが止まって IV_HIST_CURSOR_HOLD_MS たったら最新に戻す。
@@ -8833,41 +7683,23 @@ class PayoffDiagramChart(QtWidgets.QWidget):
 
         # Chart tabs (left side)
         self.chart_tabs: QtWidgets.QTabWidget = QtWidgets.QTabWidget()
-        # まだ画面に描いていないタブ: {canvas: fig}（_draw_chart_tab）
-        self._undrawn_tabs: dict[FigureCanvas, Figure] = {}
-
-        self.pnl_fig: Figure = Figure()
-        self.pnl_canvas: FigureCanvas = FigureCanvas(self.pnl_fig)
-        self.pnl_ax = self.pnl_fig.add_subplot(111)
-        self.chart_tabs.addTab(self.pnl_canvas, "損益")
-
-        self.delta_fig: Figure = Figure()
-        self.delta_canvas: FigureCanvas = FigureCanvas(self.delta_fig)
-        self.delta_ax = self.delta_fig.add_subplot(111)
-        self.chart_tabs.addTab(self.delta_canvas, "Delta")
-
-        self.gamma_fig: Figure = Figure()
-        self.gamma_canvas: FigureCanvas = FigureCanvas(self.gamma_fig)
-        self.gamma_ax = self.gamma_fig.add_subplot(111)
-        self.chart_tabs.addTab(self.gamma_canvas, "Gamma")
-
-        self.theta_fig: Figure = Figure()
-        self.theta_canvas: FigureCanvas = FigureCanvas(self.theta_fig)
-        self.theta_ax = self.theta_fig.add_subplot(111)
-        self.chart_tabs.addTab(self.theta_canvas, "Theta")
-
-        self.vega_fig: Figure = Figure()
-        self.vega_canvas: FigureCanvas = FigureCanvas(self.vega_fig)
-        self.vega_ax = self.vega_fig.add_subplot(111)
-        self.chart_tabs.addTab(self.vega_canvas, "Vega")
+        # (名前, タブ名, 縦軸の小数点以下の桁, カーソルの値の桁)
+        self.payoff_views: dict[str, PayoffPgView] = {}
+        for name, tab, axis_decimals, cursor_decimals in (
+            ("pnl", "損益", 0, 1), ("delta", "Delta", 2, 2), ("gamma", "Gamma", 6, 6),
+            ("theta", "Theta", 1, 1), ("vega", "Vega", 2, 2),
+        ):
+            view = PayoffPgView(axis_decimals, cursor_decimals)
+            self.payoff_views[name] = view
+            self.chart_tabs.addTab(view, tab)
 
         # IV推移: 建玉の表で選んだオプション行の、建時刻からのIVの動き。
         # 見た目はエントリー判定の前日比IVと同じで、0 の基準が「前日の引け」
         # ではなく「建時刻のIV（建IV%）」になる。
         self.iv_hist_widget: QtWidgets.QWidget = QtWidgets.QWidget()
-        self.iv_hist_fig: Figure = Figure()
-        self.iv_hist_canvas: FigureCanvas = FigureCanvas(self.iv_hist_fig)
-        self._iv_hist_blit: _BlitCursor = _BlitCursor(self.iv_hist_canvas)
+        self.iv_hist_view: IvHistPgView = IvHistPgView()
+        self.iv_hist_view.cursor_moved.connect(self._move_iv_hist_cursor)
+        self.iv_hist_view.cursor_left.connect(self._leave_iv_hist_cursor)
         self.iv_hist_label: QtWidgets.QLabel = QtWidgets.QLabel(
             "建玉の表でオプションの行を選ぶと、建時刻からのIVの動きを表示します"
         )
@@ -9061,26 +7893,14 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         iv_hist_vbox.setContentsMargins(0, 0, 0, 0)
         iv_hist_vbox.addLayout(iv_hist_top)
         iv_hist_vbox.addLayout(iv_hist_top2)
-        iv_hist_vbox.addWidget(self.iv_hist_canvas, stretch=1)
+        iv_hist_vbox.addWidget(self.iv_hist_view, stretch=1)
         # カーソルの値は図の下に幅いっぱいで出す。操作の行に並べると、タブレット
         # など狭い画面では残りの幅しか使えず、縦に長く折り返してしまう。
         iv_hist_vbox.addWidget(self.iv_hist_label)
         self.iv_hist_widget.setLayout(iv_hist_vbox)
         # 損益のすぐ右に置く
         self.chart_tabs.insertTab(1, self.iv_hist_widget, "IV推移")
-        self.iv_hist_canvas.mpl_connect("motion_notify_event", self._on_iv_hist_mouse_move)
-        self.iv_hist_canvas.mpl_connect("resize_event", self._on_iv_hist_resize)
         self.chart_tabs.currentChanged.connect(self._on_chart_tab_changed)
-
-        # Crosshair cursor setup — elements are created per-axis after each redraw
-        self._cursor_lines: dict[str, tuple] = {}
-        self._cursor_texts: dict[str, tuple] = {}
-        self._cursor_y_fmts: dict[str, str] = {
-            "pnl": ".1f", "delta": ".2f", "gamma": ".6f", "theta": ".1f", "vega": ".2f",
-        }
-        for canvas in (self.pnl_canvas, self.delta_canvas,
-                       self.gamma_canvas, self.theta_canvas, self.vega_canvas):
-            canvas.mpl_connect("motion_notify_event", self._on_mouse_move)
 
         # Results table (right side, below settings)
         self.result_table: QtWidgets.QTableWidget = QtWidgets.QTableWidget()
@@ -9138,93 +7958,6 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         main_layout: QtWidgets.QHBoxLayout = QtWidgets.QHBoxLayout()
         main_layout.addWidget(self.splitter)
         self.setLayout(main_layout)
-
-    # ------------------------------------------------------------------
-    #  Mouse cursor crosshair
-    # ------------------------------------------------------------------
-    def _init_cursor(self, name: str, ax) -> None:
-        """(Re-)create crosshair elements on an axes after it has been redrawn."""
-        # Preserve axis limits so the cursor elements don't alter them
-        xlim = ax.get_xlim()
-        ylim = ax.get_ylim()
-
-        h_line = ax.axhline(color="gray", linewidth=0.8, linestyle="--", visible=False)
-        v_line = ax.axvline(color="gray", linewidth=0.8, linestyle="--", visible=False)
-        self._cursor_lines[name] = (h_line, v_line)
-
-        bbox_style = dict(facecolor="black", alpha=0.7, edgecolor="none", pad=3)
-        x_text = ax.text(
-            xlim[0], ylim[0], "", fontsize=11, color="white", bbox=bbox_style,
-            visible=False, transform=ax.transData,
-        )
-        y_text = ax.text(
-            xlim[0], ylim[0], "", fontsize=11, color="white", bbox=bbox_style,
-            visible=False, transform=ax.transData,
-        )
-        self._cursor_texts[name] = (x_text, y_text, self._cursor_y_fmts[name])
-
-        # Restore original limits
-        ax.set_xlim(xlim)
-        ax.set_ylim(ylim)
-
-    def _on_mouse_move(self, event) -> None:
-        """Show crosshair and x/y labels on mouse hover for all charts."""
-        if not event.inaxes:
-            for h, v in self._cursor_lines.values():
-                h.set_visible(False)
-                v.set_visible(False)
-            for xt, yt, _ in self._cursor_texts.values():
-                xt.set_visible(False)
-                yt.set_visible(False)
-            for canvas in (self.pnl_canvas, self.delta_canvas,
-                           self.gamma_canvas, self.theta_canvas,
-                           self.vega_canvas):
-                canvas.draw_idle()
-            return
-
-        ax = event.inaxes
-        x, y = event.xdata, event.ydata
-
-        # Find which chart this event belongs to
-        name_map = {
-            id(self.pnl_ax): ("pnl", self.pnl_canvas),
-            id(self.delta_ax): ("delta", self.delta_canvas),
-            id(self.gamma_ax): ("gamma", self.gamma_canvas),
-            id(self.theta_ax): ("theta", self.theta_canvas),
-            id(self.vega_ax): ("vega", self.vega_canvas),
-        }
-        match = name_map.get(id(ax))
-        if not match:
-            return
-        name, canvas = match
-
-        if name not in self._cursor_lines:
-            return
-
-        h_line, v_line = self._cursor_lines[name]
-        x_text, y_text, y_fmt = self._cursor_texts[name]
-
-        h_line.set_ydata([y, y])
-        v_line.set_xdata([x, x])
-        h_line.set_visible(True)
-        v_line.set_visible(True)
-
-        xlim = ax.get_xlim()
-        ylim = ax.get_ylim()
-
-        x_text.set_position((x, ylim[0]))
-        x_text.set_text(f"{x:.0f}")
-        x_text.set_ha("center")
-        x_text.set_va("top")
-        x_text.set_visible(True)
-
-        y_text.set_position((xlim[0], y))
-        y_text.set_text(f"{y:{y_fmt}}")
-        y_text.set_ha("left")
-        y_text.set_va("center")
-        y_text.set_visible(True)
-
-        canvas.draw_idle()
 
     # ------------------------------------------------------------------
     #  Save / Load settings
@@ -9330,6 +8063,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self.iv_hist_interval_combo.blockSignals(True)
         self.iv_hist_interval_combo.setCurrentText(data.get("iv_hist_interval", "1m"))
         self.iv_hist_interval_combo.blockSignals(False)
+        # 図の入れ替えがあるので、合図は止めない
         self.iv_hist_vi_m1_fix_check.blockSignals(True)
         self.iv_hist_vi_m1_fix_check.setChecked(data.get("iv_hist_show_vi_m1_fix", True))
         self.iv_hist_vi_m1_fix_check.blockSignals(False)
@@ -9463,6 +8197,8 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             if self.sim_positions:
                 self._refresh_sim_table()
                 self._run_sim_analysis()
+                if self._iv_hist_tab_shown():
+                    self._update_iv_history_chart()
             if not self._update_timer.isActive():
                 self._update_timer.start()
 
@@ -9474,7 +8210,8 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self.sim_group.setVisible(is_sim)
         if is_sim:
             self._populate_months()
-            self._update_timer.start()
+            if self.isVisible():        # 閉じている間は動かさない（showEvent で始める）
+                self._update_timer.start()
         else:
             self._update_timer.stop()
 
@@ -10746,6 +9483,9 @@ class PayoffDiagramChart(QtWidgets.QWidget):
 
     def _on_update_timer(self) -> None:
         """Periodic refresh for real-time updates in simulation mode."""
+        if not self.isVisible():
+            self._update_timer.stop()       # 開いたときに showEvent が始め直す
+            return
         if self.mode_combo.currentIndex() != 1:
             return
         if not self.sim_positions:
@@ -10754,10 +9494,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         # edited, so live-price updates flow through the rest of the table.
         self._refresh_sim_table()
         self._run_sim_analysis()
-        if self._iv_hist_tab_shown() and (
-            self._iv_hist_minutes() >= 15
-            or monotonic() - self._iv_hist_drawn >= self.IV_HIST_FINE_REDRAW
-        ):
+        if self._iv_hist_tab_shown():
             self._update_iv_history_chart()
 
     # ------------------------------------------------------------------
@@ -10767,8 +9504,6 @@ class PayoffDiagramChart(QtWidgets.QWidget):
     IV_HIST_DB_INTERVAL: float = 30.0
     # 足の選択肢（分）。N と 回帰の幅は、どの足でも15分を1として数える。
     IV_HIST_INTERVALS: tuple[tuple[str, int], ...] = (("1m", 1), ("5m", 5), ("15m", 15))
-    # 15分より細かい足は点が多く描画が重いので、ライブの描き直しはこの間隔（秒）
-    IV_HIST_FINE_REDRAW: float = 5.0
     # 点がこれより多いときは × を付けず、先物の足も細い線で描く
     IV_HIST_MARK_MAX: int = 250
     # 既定値の版。既定値を変えて、保存済みの設定にも一度だけ効かせたいとき上げる。
@@ -10834,64 +9569,9 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             "</div>"
         )
 
-    def _iv_hist_margins(self) -> dict:
-        """図の余白をピクセルで決める（割合だと窓を広げるほど余白も太る）。
-        右は目盛りの数字と最新値のタグの分、下は2行の時刻の分だけ。"""
-        fig: Figure = self.iv_hist_fig
-        w_px: float = max(1.0, fig.get_size_inches()[0] * fig.dpi)
-        h_px: float = max(1.0, fig.get_size_inches()[1] * fig.dpi)
-        return {
-            "left": min(0.05, 4.0 / w_px),
-            # 右は「-10.24 (C58.5)」のタグ（100dpi で約 98px）が切れない幅。
-            # 文字は pt なので dpi に合わせて広げる。
-            "right": 1.0 - min(0.3, 106.0 * fig.dpi / 100.0 / w_px),
-            # 上は損益タブと同じ題名の1行の分
-            "top": 1.0 - min(0.15, 22.0 * fig.dpi / 100.0 / h_px),
-            "bottom": min(0.3, 36.0 / h_px),
-        }
-
     def _sync_iv_hist_title(self) -> None:
-        """IV推移の題名を損益タブと同じにする。値は毎秒動くので、図全体は
-        作り直さず文字だけ差し替える。"""
-        title = self._iv_hist_title
-        if title is None or title.get_text() == self._pnl_title:
-            return
-        title.set_text(self._pnl_title)
-        if self._iv_hist_tab_shown():
-            self.iv_hist_canvas.draw_idle()
-
-    def _on_iv_hist_resize(self, _event) -> None:
-        """窓の大きさが変わったら余白をピクセルで合わせ直す。"""
-        gs = getattr(self, "_iv_hist_gs", None)
-        if gs is not None:
-            gs.set_height_ratios(self._iv_hist_height_ratios())
-            gs.update(**self._iv_hist_margins())
-            # gs.update だけでは軸が置き直されないことがある（matplotlib 3.10）
-            # ので、各パネルの位置を gridspec から明示的に入れ直す。
-            for panel in self.iv_hist_fig.axes:
-                spec = panel.get_subplotspec()
-                if spec is not None and spec.get_gridspec() is gs:
-                    panel.set_position(spec.get_position(self.iv_hist_fig))
-            self.iv_hist_canvas.draw_idle()
-
-    # 先物パネルの高さ（px）。窓の高さを変えても先物は太らず、IVが伸び縮みする。
-    IV_HIST_FUT_PX: float = 375.0
-    # 窓が低いときでも IV パネルに最低これだけは残す（px）
-    IV_HIST_IV_MIN_PX: float = 150.0
-
-    def _iv_hist_height_ratios(self) -> list[float]:
-        """[IVパネル, 先物パネル] の高さの比。先物は IV_HIST_FUT_PX で固定。
-        窓が低くて入りきらないときは、IVパネルに IV_HIST_IV_MIN_PX を残して
-        先物の方を縮める（それでも足りなければ半分ずつ）。"""
-        fig: Figure = self.iv_hist_fig
-        h_px: float = max(1.0, fig.get_size_inches()[1] * fig.dpi)
-        m: dict = self._iv_hist_margins()
-        panel_px: float = max(2.0, h_px * (m["top"] - m["bottom"]))
-        fut_px: float = min(
-            self.IV_HIST_FUT_PX,
-            max(panel_px - self.IV_HIST_IV_MIN_PX, panel_px * 0.5),
-        )
-        return [panel_px - fut_px, fut_px]
+        """IV推移の題名を損益タブと同じにする。"""
+        self.iv_hist_view.set_title(self._pnl_title)
 
     def _iv_hist_now(self) -> datetime:
         """今の描画で使う「今」。描画の初めに1回だけ決める。"""
@@ -10912,20 +9592,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
     def _iv_hist_tab_shown(self) -> bool:
         return self.chart_tabs.currentWidget() is self.iv_hist_widget
 
-    def _draw_chart_tab(self, fig: Figure, canvas: FigureCanvas) -> None:
-        """損益・Greeks の図を描く。出ていないタブは、開いたときに描く
-        （毎秒の更新で5枚とも描くと約0.25秒かかり、ほかの窓まで重くなる）。"""
-        if self.chart_tabs.currentWidget() is not canvas:
-            self._undrawn_tabs[canvas] = fig
-            return
-        self._undrawn_tabs.pop(canvas, None)
-        fig.tight_layout()
-        canvas.draw()
-
     def _on_chart_tab_changed(self, _index: int) -> None:
-        canvas = self.chart_tabs.currentWidget()
-        if canvas in self._undrawn_tabs:
-            self._draw_chart_tab(self._undrawn_tabs[canvas], canvas)
         if self._iv_hist_tab_shown():
             self._iv_hist_sig = None
             self._update_iv_history_chart()
@@ -11706,7 +10373,6 @@ class PayoffDiagramChart(QtWidgets.QWidget):
 
     def _update_iv_history_chart(self) -> None:
         """IV推移タブを描く。中身が前回と同じなら描き直さない（毎秒の更新用）。"""
-        self._iv_hist_drawn = monotonic()
         # 1回の描画で全系列が同じ「今」を使う（ライブの点が同じ横位置に並ぶ）
         self._iv_hist_now_dt = datetime.now(DB_TZ)
         positions: list[dict] = self._selected_option_positions()
@@ -11793,10 +10459,6 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self._iv_hist_sig = signature
         self._iv_hist_vi_up = []
 
-        fig: Figure = self.iv_hist_fig
-        fig.clear()
-        self._iv_hist_vline = []
-        self._iv_hist_blit.set_artists([])
         self._iv_hist_series = series
         self._iv_hist_times = []
         self._iv_hist_up = []
@@ -11804,21 +10466,16 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self._iv_hist_fut_sigma = {}
 
         if not series:
-            ax = fig.add_subplot(111)
-            ax.axis("off")
             message: str = (
                 "建玉の表でオプションの行を選んでください（複数選択可）"
                 if not positions and not ref_on else
                 "前日の引けのIVがありません: " + "、".join(no_base) if no_base else
                 "IVのデータがありません（建時刻・DBのオプションの足を確認してください）"
             )
-            ax.text(0.5, 0.5, message, ha="center", va="center",
-                    color="#888888", fontsize=12)
-            self._iv_hist_title = ax.set_title(self._pnl_title, fontsize=10, pad=4)
-            self.iv_hist_canvas.draw_idle()
             self.iv_hist_label.setText(
                 "建玉の表でオプションの行を選ぶと、建時刻からのIVの動きを表示します"
             )
+            self.iv_hist_view.show_message(message)
             return
 
         # 横軸は時刻の並び（エントリー判定と同じく、休場の時間を詰める）
@@ -11830,180 +10487,166 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self._iv_hist_times = times
         self._iv_hist_candles = candles
         self._iv_hist_fut_sigma = fut_sigma
-
-        # 上: 建IV比IV、下: 先物（同じ横軸、隙間なし。エントリー判定と同じ積み方）
-        gs = fig.add_gridspec(
-            2, 1, height_ratios=self._iv_hist_height_ratios(), hspace=0.0,
-            **self._iv_hist_margins()
+        self._set_iv_hist_colors(series)
+        sigma_xs, sigma_ys = self._iv_hist_sigma_line(fut_sigma, index)
+        trends, trend_labels = self._iv_hist_trends(series, fut_sigma, index)
+        base_note: str = "建IV比IV（建時刻のIVを0）" + (
+            "　" + "・".join(
+                name for name, on in (("Δの線", ref_fixed), ("VI", vi_fixed)) if on
+            ) + ": 前日比（前日の引けを0・基準固定）"
+            if ref_fixed or vi_fixed else ""
         )
-        self._iv_hist_gs = gs
-        ax = fig.add_subplot(gs[0, 0])
-        ax_fut = fig.add_subplot(gs[1, 0], sharex=ax)
-        for panel in (ax, ax_fut):
-            panel.yaxis.tick_right()
-            panel.yaxis.set_label_position("right")
 
-        # セッションの変わり目（日中 08:45 / 夜間 17:00 の開始）に縦線。
-        # カーソルの縦線（灰色の破線）と見分けられるよう、実線にして明るくする。
-        # 日中開始は明るいグレー、夜間開始はくすんだ黄色。夜間の黄色は
-        # コールの黄（#ffff00）より暗く彩度を落として、IV の線と区別する。
-        for i in range(1, len(times)):
-            if jpx_session_key(times[i]) != jpx_session_key(times[i - 1]):
-                day: bool = jpx_session_key(times[i])[1]
-                for panel in (ax, ax_fut):
-                    panel.axvline(
-                        i - 0.5, color="#c8c8c8" if day else "#c8b040",
-                        linewidth=1.2, linestyle="-", alpha=0.8, zorder=1,
-                    )
+        # ---- 全上向き: 表示中の線がすべて 15分×N 前より上がっている時間帯を塗る。
+        # 塗りの始まりが「そろって上がり出した」所（買いの目安）、終わりが
+        # 「どれかが上がらなくなった」所（決済の目安）。
+        # ---- VI上向き: 日経VI固定・VI1限月固定 の2本だけで同じ判定をする。
+        # 全上向きの所は緑を残し（色が混ざらないよう）、残りだけマゼンタで塗る。
+        # 始まり・終わりの印は全上向きの印の1段上に、VI 2本の区間どおりに出す。
+        # (塗る区間, 印を出す区間, 塗り・始まりの色, 終わりの色, 凡例)
+        up_groups: list[tuple[list[bool], list[bool], str, str, str]] = []
+        if self.iv_hist_up_check.isChecked():
+            up: list[bool] = self._iv_hist_up_mask(
+                series, index, len(times), up_n * per_15m
+            )
+            self._iv_hist_up = up
+            up_groups.append((up, up, "#00ff80", "#ff6060", f"全上向き（{up_text}）"))
+        if self.iv_hist_vi_up_check.isChecked():
+            vi_lines: list[dict] = [s for s in series if s.get("is_vi")]
+            vi_up: list[bool] = []
+            vi_label: str = "VI上向き: 判定なし（VIの線が2本そろっていません）"
+            if len(vi_lines) == 2:
+                vi_label = f"VI上向き（2本とも、{up_text}）"
+                vi_up = self._iv_hist_up_mask(
+                    vi_lines, index, len(times), up_n * per_15m,
+                    need_all=True,
+                )
+                self._iv_hist_vi_up = vi_up
+            vi_only: list[bool] = [
+                v and not (self._iv_hist_up and self._iv_hist_up[k])
+                for k, v in enumerate(vi_up)
+            ]
+            up_groups.append((
+                vi_only, vi_up, self.IV_HIST_VI_FIX_COLOR, self.IV_HIST_VI_FIX_COLOR, vi_label
+            ))
+        # ±0.5σ・±1.0σ（エントリー判定・株価チャートと同じ。1σ = ATM IV / √252）。
+        # 先頭の系列の限月の、今のATM IVで引く。どちらも常に見えるよう縦軸に入れる。
+        atm_iv: float = self._iv_hist_atm_iv(series[0]["chain_symbol"])
 
-        self._draw_iv_hist_futures(ax_fut, candles, index)
+        self._draw_iv_hist(
+            series, index, (sigma_xs, sigma_ys), trends, trend_labels, no_base,
+            up_groups, atm_iv / (252 ** 0.5), base_note,
+        )
 
-        all_values: list[float] = []
-        handles: list = []
+    # ---- 図の中身
+    def _set_iv_hist_colors(self, series: list[dict]) -> None:
+        """コールは赤系・プットは青系で順に色を決める（VI は決まった色のまま）。"""
         call_n: int = 0
         put_n: int = 0
-        # × の大きさ。点が多いほど小さくして、隣とつぶれないようにする
-        mark_size: float = min(7.0, max(4.0, 7.0 * (60 / max(len(times), 1)) ** 0.5))
         for s in series:
             if s.get("is_vi"):
-                color: str = s["color"]
-            elif s["is_call"]:
-                color = self.IV_HIST_CALL_COLORS[call_n % len(self.IV_HIST_CALL_COLORS)]
+                continue
+            if s["is_call"]:
+                s["color"] = self.IV_HIST_CALL_COLORS[call_n % len(self.IV_HIST_CALL_COLORS)]
                 call_n += 1
             else:
-                color = self.IV_HIST_PUT_COLORS[put_n % len(self.IV_HIST_PUT_COLORS)]
+                s["color"] = self.IV_HIST_PUT_COLORS[put_n % len(self.IV_HIST_PUT_COLORS)]
                 put_n += 1
-            s["color"] = color
-            xs: list[int] = [index[dt] for dt, _d, _iv in s["points"]]
-            ys: list[float] = [d for _dt, d, _iv in s["points"]]
-            all_values.extend(ys)
-            # Δ0.15P/0.08C の線は破線（選んだ建玉の線と見分ける）
-            line_style: str = "--" if s.get("is_ref") else "-"
-            # 線は少し薄くして、足ごとの点（×）を目立たせる。点が多くて ×
-            # がつながってしまうときは × をやめて、線をはっきり描く
-            marks_on: bool = len(times) <= self.IV_HIST_MARK_MAX
-            ax.plot(xs, ys, color=color, linewidth=2.0 if marks_on else 1.4,
-                    linestyle=line_style, alpha=0.7 if marks_on else 0.95, zorder=2.5)
-            if marks_on:
-                # 点は ×。同じ色の線に埋もれないよう、太くして黒で縁取る
-                ax.plot(xs, ys, linestyle="none", color=color,
-                        marker="x", markersize=mark_size, markeredgewidth=1.6,
-                        path_effects=[withStroke(linewidth=3.6, foreground="#000000")],
-                        zorder=2.55)
-            # 建時刻（線の始まり）は白抜きの丸。図の始まりより前に建てて
-            # 頭を切った線には付けない。
-            if s["points"][0][0] == s["start"]:
-                ax.plot([xs[0]], [ys[0]], linestyle="none", marker="o",
-                        markersize=mark_size + 4,
-                        markerfacecolor="none", markeredgecolor=color,
-                        markeredgewidth=1.2, zorder=2.6)
-            # 最新値は右の目盛りの位置にタグで出す。オプションは行使価格を
-            # 千円単位で、P/C を頭にして後ろに付ける（+0.24 (P58)、-10.24 (C65)。
-            # 58500 なら (P58.5)）
-            tag_text: str = f"{ys[-1]:+.2f}"
-            if s.get("strike"):
-                tag_text += f" ({'C' if s['is_call'] else 'P'}{s['strike'] / 1000:g})"
-            ax.annotate(
-                tag_text,
-                xy=(1.0, ys[-1]), xycoords=ax.get_yaxis_transform(),
-                xytext=(3, 0), textcoords="offset points",
-                ha="left", va="center", color="#101418", fontsize=9,
-                bbox=dict(boxstyle="square,pad=0.25", fc=color, ec="none"),
-                annotation_clip=False, zorder=6,
+
+    @staticmethod
+    def _iv_hist_tag_text(s: dict) -> str:
+        """最新値は右の目盛りの位置にタグで出す。オプションは行使価格を
+        千円単位で、P/C を頭にして後ろに付ける（+0.24 (P58)、-10.24 (C65)。
+        58500 なら (P58.5)）"""
+        text: str = f"{s['points'][-1][1]:+.2f}"
+        if s.get("strike"):
+            text += f" ({'C' if s['is_call'] else 'P'}{s['strike'] / 1000:g})"
+        return text
+
+    @staticmethod
+    def _iv_hist_legend_text(s: dict) -> str:
+        based: str = (
+            f"{s['base_dt'].strftime('%m/%d %H:%M')} 引け" if s.get("base_dt")
+            else s["start"].strftime("%m/%d %H:%M")
+        )
+        return (
+            f"{s['label']}  {'基準VI' if s.get('is_vi') else '基準IV'} "
+            f"{s['base']:.2f}%（{based}）"
+        )
+
+    @staticmethod
+    def _iv_hist_session_lines(times: list[datetime]) -> list[tuple[float, str]]:
+        """セッションの変わり目の（横の位置, 色）。"""
+        return [
+            (i - 0.5, "#c8c8c8" if jpx_session_key(times[i])[1] else "#c8b040")
+            for i in range(1, len(times))
+            if jpx_session_key(times[i]) != jpx_session_key(times[i - 1])
+        ]
+
+    @staticmethod
+    def _iv_hist_sigma_line(
+        fut_sigma: dict, index: dict[datetime, int]
+    ) -> tuple[list[float], list[float]]:
+        """先物σの線の点。セッションの変わり目は NaN で切る。"""
+        xs: list[float] = []
+        ys: list[float] = []
+        prev_key: tuple | None = None
+        for dt in sorted(fut_sigma):
+            key: tuple = jpx_session_key(dt)
+            if prev_key is not None and key != prev_key:
+                xs.append(index[dt] - 0.5)
+                ys.append(float("nan"))
+            prev_key = key
+            xs.append(index[dt])
+            ys.append(fut_sigma[dt][0])
+        return xs, ys
+
+    def _iv_hist_atm_iv(self, chain_symbol: str) -> float:
+        """限月の今のATM IV（年率%）。無ければ 0。"""
+        portfolio: PortfolioData = self.option_engine.get_portfolio(self.portfolio_name)
+        chain: ChainData | None = portfolio.chains.get(chain_symbol)
+        if chain is None or not chain.atm_index:
+            return 0.0
+        atm_call = chain.calls.get(chain.atm_index)
+        atm_put = chain.puts.get(chain.atm_index)
+        ivs = [o.mid_impv for o in (atm_call, atm_put) if o is not None and o.mid_impv]
+        return sum(ivs) / len(ivs) * 100 if ivs else 0.0
+
+    def _iv_hist_trends(
+        self, series: list[dict], fut_sigma: dict, index: dict[datetime, int]
+    ) -> tuple[list[dict], list[str]]:
+        """曲線の回帰（天井・底と現在のトレンド）と、その凡例。"""
+        trends: list[dict] = []
+        labels: list[str] = []
+        width: int = self.iv_hist_vi_trend_spin.value()
+
+        def fit_line(s: dict) -> dict | None:
+            return self._iv_hist_vi_trend(
+                [index[dt] for dt, _d, _iv in s["points"]],
+                [d for _dt, d, _iv in s["points"]],
             )
-            handles.append(Line2D(
-                [], [], color=color, linewidth=2.0, linestyle=line_style,
-                marker="x" if marks_on else "", markersize=6, markeredgewidth=1.6,
-                label=(
-                    f"{s['label']}  {'基準VI' if s.get('is_vi') else '基準IV'} "
-                    f"{s['base']:.2f}%"
-                    + (
-                        f"（{s['base_dt'].strftime('%m/%d %H:%M')} 引け）"
-                        if s.get("base_dt") else
-                        f"（{s['start'].strftime('%m/%d %H:%M')}）"
-                    )
-                ),
-            ))
-        for label in no_base:
-            handles.append(Line2D(
-                [], [], linestyle="none", label=f"{label}  前日の引けの値なし",
-            ))
 
-        # ---- 先物σ（エントリー判定の前日比IVと同じ黄の線）
-        # 高さは σ × IVの1σ（＝先物の前日比%）。前日終値はセッションごとに
-        # 変わるので、変わり目で線を切る（つなぐと段差が縦線に見える）。
-        if fut_sigma:
-            sig_times: list[datetime] = sorted(fut_sigma)
-            sx: list[float] = []
-            sy: list[float] = []
-            prev_key: tuple | None = None
-            for dt in sig_times:
-                key: tuple = jpx_session_key(dt)
-                if prev_key is not None and key != prev_key:
-                    sx.append(index[dt] - 0.5)
-                    sy.append(float("nan"))
-                prev_key = key
-                sx.append(index[dt])
-                sy.append(fut_sigma[dt][0])
-            ax.plot(sx, sy, color="#ffff00", linewidth=1.5, linestyle="-",
-                    alpha=0.9, zorder=2.4)
-            ax.plot(sx, sy, linestyle="none", color="#ffff00",
-                    marker=".", markersize=3.0, zorder=2.4)
-            all_values.extend(v for v, _sig in fut_sigma.values())
-            last_y, last_sigma = fut_sigma[sig_times[-1]]
-            handles.append(Line2D(
-                [], [], color="#ffff00", linewidth=1.5, marker=".", markersize=3.0,
-                label=f"先物σ {last_sigma:+.2f}（高さ＝前日比%）",
-            ))
-
-        # ---- 日経VI固定・VI1限月固定 の曲線の回帰（天井・底と現在のトレンド）
-        vi_proj: int = 0
         if self.iv_hist_vi_trend_check.isChecked():
             # 日経VI固定 と VI1限月固定 のそれぞれに引く（出している線だけ）
-            for vi_s in (s for s in series if s.get("is_vi")):
-                vi_result: tuple[int, int] | None = self._draw_iv_hist_vi_trend(
-                    ax,
-                    [index[dt] for dt, _d, _iv in vi_s["points"]],
-                    [d for _dt, d, _iv in vi_s["points"]],
-                    all_values,
-                )
-                if vi_result is None:
-                    continue
-                tops_n, bottoms_n = vi_result
-                handles.append(Line2D(
-                    [], [], color="#ffffff", linewidth=2.0, linestyle=":",
-                    label=(
-                        f"{vi_s['label']} 回帰曲線"
-                        f"（幅{self.iv_hist_vi_trend_spin.value()}）"
-                        f"▼天井{tops_n} ▲底{bottoms_n}"
-                    ),
-                ))
-
-        # ---- 描いたプット・コールの線にも同じ曲線の回帰（色・線種も同じ）
-        if self.iv_hist_iv_trend_check.isChecked():
-            iv_tops: int = 0
-            iv_bottoms: int = 0
-            drawn: int = 0
             for s in series:
-                if s.get("is_vi"):
+                trend: dict | None = fit_line(s) if s.get("is_vi") else None
+                if trend is None:
                     continue
-                result = self._draw_iv_hist_vi_trend(
-                    ax,
-                    [index[dt] for dt, _d, _iv in s["points"]],
-                    [d for _dt, d, _iv in s["points"]],
-                    all_values,
+                trends.append(trend)
+                labels.append(
+                    f"{s['label']} 回帰曲線（幅{width}）"
+                    f"▼天井{len(trend['tops'])} ▲底{len(trend['bottoms'])}"
                 )
-                if result is None:
-                    continue
-                drawn += 1
-                iv_tops += result[0]
-                iv_bottoms += result[1]
+        if self.iv_hist_iv_trend_check.isChecked():
+            found: list[dict] = [
+                t for t in (fit_line(s) for s in series if not s.get("is_vi")) if t
+            ]
+            lines_n: int = len(found)
             # 先物σの線にも引く。前日終値が変わるセッションの変わり目で線が
             # 切れているので、回帰もセッションごとに分ける（段差をならさない）。
             sessions: dict[tuple, list[datetime]] = {}
             for dt in sorted(fut_sigma):
                 sessions.setdefault(jpx_session_key(dt), []).append(dt)
-            fut_drawn: bool = False
             for dts in sessions.values():
                 pcts = np.array([fut_sigma[dt][0] for dt in dts])
                 sigs = np.array([fut_sigma[dt][1] for dt in dts])
@@ -12013,206 +10656,82 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 # 高さ（前日比%）→ σ の倍率。前日比0の点は割れないので中央値で代える
                 scale = np.full(len(dts), float(np.median(sigs[nonzero] / pcts[nonzero])))
                 scale[nonzero] = sigs[nonzero] / pcts[nonzero]
-                result = self._draw_iv_hist_vi_trend(
-                    ax, [index[dt] for dt in dts], pcts.tolist(), all_values,
-                    label_scale=scale,
+                trend = self._iv_hist_vi_trend(
+                    [index[dt] for dt in dts], pcts.tolist(), label_scale=scale,
                 )
-                if result is None:
-                    continue
-                fut_drawn = True
-                iv_tops += result[0]
-                iv_bottoms += result[1]
-            drawn += fut_drawn
-            if drawn:
-                handles.append(Line2D(
-                    [], [], color="#ffffff", linewidth=2.0, linestyle=":",
-                    label=(
-                        f"IV回帰曲線（幅{self.iv_hist_vi_trend_spin.value()}・"
-                        f"{drawn}本）▼天井{iv_tops} ▲底{iv_bottoms}"
-                    ),
-                ))
-
-        # ---- 全上向き: 表示中の線がすべて 15分×N 前より上がっている時間帯を塗る。
-        # 塗りの始まりが「そろって上がり出した」所（買いの目安）、終わりが
-        # 「どれかが上がらなくなった」所（決済の目安）。
-        def mark_runs(flags: list[bool], y_pt: int, start: str, stop: str) -> None:
-            """始まり（▲）と終わり（▼）を下端に置く。終わりは最後の点まで続いて
-            いるなら、まだ上向き中なので付けない。"""
-            for i, j in self._iv_hist_runs(flags):
-                marks = [("▲", i - 0.5, start)]
-                if j < len(flags) - 1:
-                    marks.append(("▼", j + 0.5, stop))
-                for mark, mark_x, mark_color in marks:
-                    ax.annotate(mark, xy=(mark_x, 0),
-                                xycoords=("data", "axes fraction"),
-                                xytext=(0, y_pt), textcoords="offset points",
-                                ha="center", va="bottom", color=mark_color,
-                                fontsize=8, zorder=4)
-
-        def shade_runs(flags: list[bool], color: str) -> None:
-            """区間を上下のパネルとも薄く塗る（区間が多いので、まとめて描く）。"""
-            spans: list = [
-                [(i - 0.5, 0), (i - 0.5, 1), (j + 0.5, 1), (j + 0.5, 0)]
-                for i, j in self._iv_hist_runs(flags)
-            ]
-            if not spans:
-                return
-            for panel in (ax, ax_fut):
-                panel.add_collection(PolyCollection(
-                    spans, facecolors=color, edgecolors="none", alpha=0.12,
-                    linewidths=0, zorder=0.5, transform=panel.get_xaxis_transform(),
-                ), autolim=False)
-
-        self._iv_hist_up = []
-        if self.iv_hist_up_check.isChecked():
-            up: list[bool] = self._iv_hist_up_mask(
-                series, index, len(times), up_n * per_15m
-            )
-            self._iv_hist_up = up
-            shade_runs(up, "#00ff80")
-            mark_runs(up, 2, "#00ff80", "#ff6060")
-            handles.append(Patch(
-                facecolor=to_rgba("#00ff80", 0.17), edgecolor="none",
-                label=f"全上向き（{up_text}）",
-            ))
-
-        # ---- VI上向き: 日経VI固定・VI1限月固定 の2本だけで同じ判定をする。
-        # 全上向きの所は緑を残し（色が混ざらないよう）、残りだけマゼンタで塗る。
-        # 始まり・終わりの印は全上向きの印の1段上に、VI 2本の区間どおりに出す。
-        if self.iv_hist_vi_up_check.isChecked():
-            vi_lines: list[dict] = [s for s in series if s.get("is_vi")]
-            vi_label: str = f"VI上向き（2本とも、{up_text}）"
-            if len(vi_lines) == 2:
-                vi_up: list[bool] = self._iv_hist_up_mask(
-                    vi_lines, index, len(times), up_n * per_15m,
-                    need_all=True,
+                if trend:
+                    found.append(trend)
+            if found:
+                drawn: int = lines_n + (len(found) > lines_n)   # 先物σは何区間でも1本
+                labels.append(
+                    f"IV回帰曲線（幅{width}・{drawn}本）"
+                    f"▼天井{sum(len(t['tops']) for t in found)} "
+                    f"▲底{sum(len(t['bottoms']) for t in found)}"
                 )
-                self._iv_hist_vi_up = vi_up
-                vi_only: list[bool] = [
-                    v and not (self._iv_hist_up and self._iv_hist_up[k])
-                    for k, v in enumerate(vi_up)
-                ]
-                shade_runs(vi_only, self.IV_HIST_VI_FIX_COLOR)
-                mark_runs(vi_up, 12, self.IV_HIST_VI_FIX_COLOR, self.IV_HIST_VI_FIX_COLOR)
-            else:
-                vi_label = "VI上向き: 判定なし（VIの線が2本そろっていません）"
-            handles.append(Patch(
-                facecolor=to_rgba(self.IV_HIST_VI_FIX_COLOR, 0.17), edgecolor="none",
-                label=vi_label,
-            ))
+            trends += found
+        return trends, labels
 
-        # ±0.5σ・±1.0σ（エントリー判定・株価チャートと同じ。1σ = ATM IV / √252）。
-        # 先頭の系列の限月の、今のATM IVで引く。どちらも常に見えるよう縦軸に入れる。
-        portfolio: PortfolioData = self.option_engine.get_portfolio(self.portfolio_name)
-        chain: ChainData | None = portfolio.chains.get(series[0]["chain_symbol"])
-        atm_iv: float = 0.0
-        if chain is not None and chain.atm_index:
-            atm_call = chain.calls.get(chain.atm_index)
-            atm_put = chain.puts.get(chain.atm_index)
-            ivs = [o.mid_impv for o in (atm_call, atm_put) if o is not None and o.mid_impv]
-            if ivs:
-                atm_iv = sum(ivs) / len(ivs) * 100
-        if atm_iv:
-            sigma_1: float = atm_iv / (252 ** 0.5)
-            for n_sigma in (1.0, 0.5, -0.5, -1.0):
-                y: float = n_sigma * sigma_1
-                text: str = f"{n_sigma:+.1f}σ"
-                ax.axhline(y, color="#ffffff", linewidth=1.0, linestyle="--",
-                           alpha=0.75, zorder=3)
-                ax.annotate(
-                    text, xy=(0, y), xytext=(6, 0), textcoords="offset points",
-                    color="#dddddd", fontsize=8, va="center", ha="left", zorder=4,
-                )
-                all_values.append(y)
-            # σの段のIVポイントを右のY軸にも出す（例: +0.5σ の高さに +0.72）。
-            # 近すぎるふつうの目盛りは SigmaGapLocator が抜く。
-            sigma_levels: list[float] = [
-                n_sigma * sigma_1 for n_sigma in (-1.0, -0.5, 0.5, 1.0)
-            ]
-            ax.yaxis.set_major_locator(SigmaGapLocator(sigma_levels))
-            ax.yaxis.set_minor_locator(matplotlib.ticker.FixedLocator(sigma_levels))
-            ax.yaxis.set_minor_formatter(
-                matplotlib.ticker.FuncFormatter(lambda v, _pos: f"{v:+.2f}")
+    def _draw_iv_hist(
+        self, series: list[dict], index: dict[datetime, int],
+        sigma_line: tuple[list[float], list[float]], trends: list[dict],
+        trend_labels: list[str], no_base: list[str], up_groups: list[tuple],
+        sigma_1: float, base_note: str,
+    ) -> None:
+        """図に中身を渡す。"""
+        times: list[datetime] = self._iv_hist_times
+        lines: list[dict] = []
+        tags: list[tuple[float, str, str, str]] = []
+        legend: list[str] = []
+        for s in series:
+            lines.append({
+                "xs": [index[dt] for dt, _d, _iv in s["points"]],
+                "ys": [d for _dt, d, _iv in s["points"]],
+                "color": s["color"], "dashed": bool(s.get("is_ref")),
+                "start": s["points"][0][0] == s["start"],
+            })
+            tags.append((s["points"][-1][1], self._iv_hist_tag_text(s), "#101418", s["color"]))
+            mark: str = "╌╌" if s.get("is_ref") else "━"
+            legend.append(
+                f"<span style='color:{s['color']}'>{mark}</span> {self._iv_hist_legend_text(s)}"
             )
-            ax.tick_params(axis="y", which="minor", labelsize=8, length=5,
-                           color="#ffffff", labelcolor="#ffffff")
-
-        # 0の線（＝建IV）: エントリー判定と同じ灰色の実線
-        ax.axhline(0, color="#aaaaaa", linewidth=1.5, linestyle="-", zorder=2.8)
-
-        span: float = max((abs(v) for v in all_values), default=1.0) or 1.0
-        lo_v: float = min(all_values, default=0.0)
-        hi_v: float = max(all_values, default=0.0)
-        ax.set_ylim(min(0.0, lo_v) - span * 0.12, max(0.0, hi_v) + span * 0.25)
-        # 先物σの札は右の目盛りの外に、σの値で（エントリー判定と同じ）。
-        # 軸の外なら端で止めて矢印を付ける。
-        if fut_sigma:
-            last_y, last_sigma = fut_sigma[max(fut_sigma)]
-            tag_text: str = f"{last_sigma:+.2f}σ"
-            tag_y: float = last_y
-            iv_y0, iv_y1 = ax.get_ylim()
-            if last_y > iv_y1:
-                tag_y, tag_text = iv_y1, f"↑{tag_text}"
-            elif last_y < iv_y0:
-                tag_y, tag_text = iv_y0, f"↓{tag_text}"
-            ax.annotate(
-                tag_text,
-                xy=(1.0, tag_y), xycoords=ax.get_yaxis_transform(),
-                xytext=(3, 0), textcoords="offset points",
-                ha="left", va="center", color="#ffff00", fontsize=8,
-                bbox=dict(boxstyle="square,pad=0.2", fc="#101418", ec="none"),
-                annotation_clip=False, zorder=6,
+        legend += [f"{label}  前日の引けの値なし" for label in no_base]
+        if self._iv_hist_fut_sigma:
+            last_y, last_sigma = self._iv_hist_fut_sigma[max(self._iv_hist_fut_sigma)]
+            tags.append((last_y, f"{last_sigma:+.2f}σ", "#ffff00", "#101418"))
+            legend.append(
+                "<span style='color:#ffff00'>━</span> "
+                f"先物σ {last_sigma:+.2f}（高さ＝前日比%）"
             )
-        # VI回帰の予測の分だけ右へ広げる（その先に時刻は無いので目盛りは出ない）
-        ax.set_xlim(-0.5, max(len(times) - 0.5, 0.5) + vi_proj)
+        legend += [f"<span>┈┈</span> {label}" for label in trend_labels]
 
-        step: int = max(1, math.ceil(len(times) / 8))
-        ticks: list[int] = list(range(0, len(times), step))
-        ax_fut.set_xticks(ticks)
-        tick_labels = ax_fut.set_xticklabels(
-            [times[i].strftime("%m/%d\n%H:%M") for i in ticks], fontsize=8
-        )
-        # 左の余白は詰めてあるので、先頭の時刻は左寄せにして切れないようにする
-        if tick_labels:
-            tick_labels[0].set_horizontalalignment("left")
+        bands: list[tuple[float, float, str]] = []
+        up_marks: list[tuple[float, int, bool, str]] = []
+        for shaded, marked, start_color, stop_color, label in up_groups:
+            bands += [(i - 0.5, j + 0.5, start_color) for i, j in self._iv_hist_runs(shaded)]
+            row: int = 1 if marked is not self._iv_hist_up else 0
+            for i, j in self._iv_hist_runs(marked):
+                up_marks.append((i - 0.5, row, True, start_color))
+                if j < len(marked) - 1:     # 最後まで続いているなら、まだ上向き中
+                    up_marks.append((j + 0.5, row, False, stop_color))
+            legend.append(f"<span style='color:{start_color}'>■</span> {label}")
 
-        ax.set_axisbelow(True)
-        ax.tick_params(labelsize=8, labelbottom=False)
-        ax.grid(True, axis="y", alpha=0.12)
-        for spine in ("top", "left"):
-            ax.spines[spine].set_visible(False)
-        # 損益タブと同じ題名（チェックした建玉の合計のギリシャ・IV差）
-        self._iv_hist_title = ax.set_title(self._pnl_title, fontsize=10, pad=4)
-        # 軸の説明は図の外に余白を取るので、パネルの中に小さく置く
-        ax.text(
-            0.995, 0.99,
-            "建IV比IV（建時刻のIVを0）"
-            + (
-                "　" + "・".join(
-                    name for name, on in (("Δの線", ref_fixed), ("VI", vi_fixed))
-                    if on
-                ) + ": 前日比（前日の引けを0・基準固定）"
-                if ref_fixed or vi_fixed else ""
+        minutes: int = self._iv_hist_minutes()
+        self.iv_hist_view.set_data(
+            times=times, minutes=minutes, lines=lines,
+            marks_on=len(times) <= self.IV_HIST_MARK_MAX,
+            candles=self._iv_hist_candles, sigma_line=sigma_line, sigma_1=sigma_1,
+            trends=trends, bands=bands, session_lines=self._iv_hist_session_lines(times),
+            up_marks=up_marks, tags=tags, legend=legend,
+            notes=(
+                base_note,
+                f"先物{minutes}分足（実体の中心を0）" if self._iv_hist_candles
+                else "先物の分足がありません",
             ),
-            transform=ax.transAxes, ha="right", va="top",
-            color="#aaaaaa", fontsize=8, zorder=4,
         )
-        ax.legend(handles=handles, loc="upper left", fontsize=8, framealpha=0.6,
-                  ncol=2, handlelength=1.2, columnspacing=1.0)
-
-        # カーソルの縦線は上下のパネルに1本ずつ
-        self._iv_hist_vline = [
-            panel.axvline(0, color="gray", linewidth=0.8, linestyle="--",
-                          visible=False, zorder=5, animated=True)
-            for panel in (ax, ax_fut)
-        ]
-        self._iv_hist_blit.set_artists(self._iv_hist_vline)
-        # 描き直しで縦線が作り直されるので、カーソルを残している間は元の時刻に戻す
         if self._iv_hist_cursor_dt is not None:
             self._show_iv_hist_cursor(self._iv_hist_nearest_index(self._iv_hist_cursor_dt))
         else:
             self._set_iv_hist_label(len(times) - 1)
-        self.iv_hist_canvas.draw_idle()
 
     @staticmethod
     def _loess(x: np.ndarray, y: np.ndarray, width: int) -> tuple[np.ndarray, np.ndarray]:
@@ -12241,11 +10760,10 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         coef = np.linalg.solve(left, right[:, :, None])[:, :, 0]
         return coef[:, 0], coef[:, 1] / h[:, 0]
 
-    def _draw_iv_hist_vi_trend(
-        self, ax, xs: list[int], ys: list[float], all_values: list[float],
-        label_scale: np.ndarray | None = None,
-    ) -> tuple[int, int] | None:
-        """日経VI の曲線の回帰（LOESS）で、天井・底と現在のトレンドを描く。
+    def _iv_hist_vi_trend(
+        self, xs: list[int], ys: list[float], label_scale: np.ndarray | None = None,
+    ) -> dict | None:
+        """日経VI の曲線の回帰（LOESS）で、天井・底と現在のトレンドを求める。
 
         - 曲線: 図の始まりからの全点に、幅（VI回帰の「幅」）ごとの局所2次の
           重み付き最小二乗を当てた滑らかな線。山・谷を通る。
@@ -12254,7 +10772,8 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         日経VI固定・VI1限月固定・プット・コール・先物σの線に使う。凡例は呼び出し側で付ける。
         label_scale は天井・底の数字に掛ける点ごとの倍率（先物σは高さが
         前日比%なので、これで σ に直して「σ」を付ける）。
-        戻り値は（天井の数, 底の数）。点が少なくて引けないときは None。
+        戻り値は {x, fit（曲線）, tops, bottoms（天井・底の (x, 高さ, 数字)）}。
+        点が少なくて引けないときは None。
         """
         x = np.asarray(xs, dtype=float)
         y = np.asarray(ys, dtype=float)
@@ -12266,8 +10785,6 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         if n < 6 or np.ptp(x) == 0:
             return None
 
-        # 曲線は白の点線（VI のマゼンタの実線と見分ける）
-        color: str = "#ffffff"
         # 幅は15分単位。この線の点の間隔に合わせて点数に直す（1分足の記録が
         # 無い日のオプションの線は、細かい足でも15分ごとの点しか無い）
         step: float = float(np.median(np.diff(x)))
@@ -12276,8 +10793,6 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             * max(1.0, 15 / self._iv_hist_minutes() / max(step, 1.0))
         ))
         fit, _slope = self._loess(x, y, width)
-        ax.plot(x, fit, color=color, linewidth=2.0, linestyle=":",
-                alpha=0.9, zorder=2.56)
 
         # ---- 天井・底（ジグザグ: 直前の極値から thr 以上戻したら確定）
         sd: float = float(np.std(y - fit))
@@ -12316,97 +10831,10 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                     bottoms.append(ext_i)
                     trend, ext_i = 1, i
 
-        def _mark(idx: list[int], marker: str, mcolor: str, va: str, dy: int) -> None:
-            if not idx:
-                return
-            ax.plot(x[idx], fit[idx], linestyle="none", marker=marker, markersize=8,
-                    markerfacecolor=mcolor, markeredgecolor="#000000",
-                    markeredgewidth=0.8, zorder=2.8)
-            for i in idx:
-                ax.annotate(
-                    f"{fit[i] * scale[i]:+.2f}{unit}", xy=(x[i], fit[i]), xytext=(0, dy),
-                    textcoords="offset points", ha="center", va=va,
-                    color=mcolor, fontsize=8, fontweight="bold", zorder=4,
-                    bbox=dict(facecolor="black", alpha=0.6, edgecolor="none", pad=1),
-                )
+        def points(idx: list[int]) -> list[tuple[float, float, str]]:
+            return [(x[i], fit[i], f"{fit[i] * scale[i]:+.2f}{unit}") for i in idx]
 
-        _mark(tops, "v", "#ff6060", "bottom", 7)
-        _mark(bottoms, "^", "#00ff80", "top", -7)
-
-        all_values.extend(fit.tolist())
-        return len(tops), len(bottoms)
-
-    def _draw_iv_hist_futures(
-        self, ax_fut, candles: dict, index: dict[datetime, int]
-    ) -> None:
-        """先物の足。どの足も実体の中心（(始値+終値)/2）を 0 の水平線に
-        そろえて描く。値段の水準は消え、各足の値幅・向き・実体の大きさだけを
-        並べて比べられる。色はエントリー判定と同じ（陽線は赤の塗り、陰線は
-        水色の白抜き）。"""
-        up_color: str = "#ff4b4b"
-        down_color: str = "#4bffff"
-        body_w: float = 0.62
-        wick_segs: list = []
-        wick_colors: list[str] = []
-        filled: list = []
-        hollow: list = []
-        extent: list[float] = []
-        # 足が多いと線の太さで隣とつながって塗りつぶしになるので細くする
-        line_w: float = 1.0 if len(index) <= self.IV_HIST_MARK_MAX else 0.5
-        for dt, (o, h, low, c) in candles.items():
-            i = index.get(dt)
-            if i is None:
-                continue
-            mid: float = (o + c) / 2
-            o, h, low, c = o - mid, h - mid, low - mid, c - mid
-            up: bool = c >= o
-            color: str = up_color if up else down_color
-            top: float = max(o, c)
-            bottom: float = min(o, c)
-            if h > top:
-                wick_segs.append([(i, top), (i, h)])
-                wick_colors.append(color)
-            if bottom > low:
-                wick_segs.append([(i, low), (i, bottom)])
-                wick_colors.append(color)
-            top = bottom + max(top - bottom, 0.5)     # 同値の足も細い線で見せる
-            verts = [(i - body_w / 2, bottom), (i + body_w / 2, bottom),
-                     (i + body_w / 2, top), (i - body_w / 2, top)]
-            (filled if up else hollow).append(verts)
-            extent.extend((h, low))
-
-        if wick_segs:
-            ax_fut.add_collection(LineCollection(
-                wick_segs, colors=wick_colors, linewidths=line_w, zorder=2.2
-            ))
-        if filled:
-            ax_fut.add_collection(PolyCollection(
-                filled, facecolors=up_color, edgecolors=up_color,
-                linewidths=line_w, zorder=2.2
-            ))
-        if hollow:
-            ax_fut.add_collection(PolyCollection(
-                hollow, facecolors="#000000", edgecolors=down_color,
-                linewidths=line_w, zorder=2.2
-            ))
-        # 0 の線（＝どの足も実体の中心がここ）
-        ax_fut.axhline(0, color="#aaaaaa", linewidth=1.0, linestyle="-", zorder=2.0)
-
-        span: float = max((abs(v) for v in extent), default=10.0) or 10.0
-        ax_fut.set_ylim(-span * 1.1, span * 1.1)
-        ax_fut.text(
-            0.995, 0.97, f"先物{self._iv_hist_minutes()}分足（実体の中心を0）",
-            transform=ax_fut.transAxes, ha="right", va="top",
-            color="#aaaaaa", fontsize=8, zorder=4,
-        )
-        ax_fut.tick_params(labelsize=8)
-        ax_fut.grid(True, axis="y", alpha=0.12)
-        ax_fut.set_axisbelow(True)
-        for spine in ("top", "left"):
-            ax_fut.spines[spine].set_visible(False)
-        if not candles:
-            ax_fut.text(0.5, 0.5, "先物の分足がありません", transform=ax_fut.transAxes,
-                        ha="center", va="center", color="#888888", fontsize=10)
+        return {"x": x, "fit": fit, "tops": points(tops), "bottoms": points(bottoms)}
 
     @staticmethod
     def _iv_hist_runs(flags: list[bool]) -> list[tuple[int, int]]:
@@ -12534,36 +10962,29 @@ class PayoffDiagramChart(QtWidgets.QWidget):
 
     def _show_iv_hist_cursor(self, ix: int) -> None:
         """縦線を ix 番目に置き、その時刻の値をラベルに出す。"""
-        for line in self._iv_hist_vline:
-            line.set_xdata([ix, ix])
-            line.set_visible(True)
+        self.iv_hist_view.show_cursor(ix)
         self._set_iv_hist_label(ix)
 
     def _clear_iv_hist_cursor(self) -> None:
         """縦線を消し、ラベルを最新の値に戻す。"""
         self._iv_hist_cursor_timer.stop()
         self._iv_hist_cursor_dt = None
+        self.iv_hist_view.hide_cursor()
         if not self._iv_hist_times:
             return
-        for line in self._iv_hist_vline:
-            line.set_visible(False)
         self._set_iv_hist_label(len(self._iv_hist_times) - 1)
-        self._iv_hist_blit.refresh()
 
-    def _on_iv_hist_mouse_move(self, event) -> None:
-        if not self._iv_hist_times or not self._iv_hist_vline:
-            return
-        if not event.inaxes or event.xdata is None:
-            if self._iv_hist_cursor_dt is not None:
-                self._clear_iv_hist_cursor()
-            return
-        ix: int = min(max(int(round(event.xdata)), 0), len(self._iv_hist_times) - 1)
+    def _leave_iv_hist_cursor(self) -> None:
+        """マウスが図の外に出た。"""
+        if self._iv_hist_cursor_dt is not None:
+            self._clear_iv_hist_cursor()
+
+    def _move_iv_hist_cursor(self, ix: int) -> None:
+        """マウスが ix 番目の時刻に来た。"""
         self._iv_hist_cursor_timer.start()      # 動くたびに数え直す
-        if self._iv_hist_cursor_dt == self._iv_hist_times[ix]:
-            return                              # 同じ足の中なら何も変わらない
-        self._iv_hist_cursor_dt = self._iv_hist_times[ix]
-        self._show_iv_hist_cursor(ix)
-        self._iv_hist_blit.refresh()
+        if self._iv_hist_cursor_dt != self._iv_hist_times[ix]:
+            self._iv_hist_cursor_dt = self._iv_hist_times[ix]
+            self._show_iv_hist_cursor(ix)
 
     def _resync_sim_instruments(self) -> None:
         """各行の OptionData / UnderlyingData を、今エンジンにある実体に繋ぎ直す。
@@ -13406,26 +11827,6 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         self._run_sim_analysis()
 
     @staticmethod
-    def _draw_sigma_x_tags(ax, prices, tags: list[tuple[float, str]]) -> None:
-        """前日終値・σ縦線の値段を、X軸の目盛りの数字の下の行（元のX軸名の
-        位置）に札で出す。点数図の札と同じ見た目（地は暗い色、字は線の色）。
-        描いている価格の範囲の外の線は出さない。"""
-        if not len(prices):
-            return
-        x_min, x_max = float(prices[0]), float(prices[-1])
-        for tag_x, tag_color in tags:
-            if not (x_min <= tag_x <= x_max):
-                continue
-            ax.annotate(
-                f"{tag_x:,.0f}",
-                xy=(tag_x, 0.0), xycoords=ax.get_xaxis_transform(),
-                xytext=(0, -19), textcoords="offset points",
-                ha="center", va="top", color=tag_color, fontsize=8,
-                bbox=dict(boxstyle="square,pad=0.2", fc="#101418", ec="none"),
-                annotation_clip=False, zorder=6,
-            )
-
-    @staticmethod
     def _find_upside_breakeven(
         prices, pnl: list[float], current_price: float
     ) -> float | None:
@@ -13504,7 +11905,9 @@ class PayoffDiagramChart(QtWidgets.QWidget):
         base_price: float | None = None,
         daily_iv: float | None = None,
     ) -> None:
-        self.pnl_ax.clear()
+        view: PayoffPgView = self.payoff_views["pnl"]
+        layer: PayoffLayer = view.panel.layer
+        layer.begin()
 
         # Individual position legs (thin, semi-transparent)
         if show_legs and leg_pnl_arrs:
@@ -13515,59 +11918,17 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             for i, (key, pnls) in enumerate(leg_pnl_arrs.items()):
                 color = leg_colors[i % len(leg_colors)]
                 label = leg_labels.get(key, str(key))
-                self.pnl_ax.plot(
+                layer.plot(
                     prices, pnls, color=color, linewidth=1, alpha=0.6, label=label,
                 )
 
-        # Main scenario curves
-        self.pnl_ax.plot(prices, pnl_now, color="white", linewidth=2.5, label="現在")
-        self.pnl_ax.plot(
-            prices, pnl_day_same, color="#00BFFF", linewidth=2,
-            label=f"+{days}日(同IV)",
-        )
-        self.pnl_ax.plot(
-            prices, pnl_day_adj, color="#FFD700", linewidth=2,
-            label=f"+{days}日(IV変動)",
-        )
+        self._draw_payoff_curves(layer, prices, pnl_now, pnl_day_same, pnl_day_adj, days)
         if self.show_expiry_check.isChecked():
-            self.pnl_ax.plot(
+            layer.plot(
                 prices, pnl_expiry, color="#808080", linewidth=1,
                 linestyle="--", label="満期",
             )
-
-        # Reference lines
-        self.pnl_ax.axvline(
-            x=current_price, color="#00FFFF", linestyle=":", alpha=0.9, linewidth=2.2,
-            label=f"現在値: {current_price:.0f}",
-        )
-        self.pnl_ax.axhline(y=0, color="#00E676", linestyle="-", alpha=0.6)
-
-        # Base price (previous day's futures close) + ATM IV daily bands,
-        # drawn as vertical lines like vnpy.chart.item.CandleItem._draw_bar_picture:
-        # base_price × (1 ± daily_iv × mult) for mult 0.5/1.0/1.5/2.0.
-        if base_price:
-            self.pnl_ax.axvline(
-                x=base_price, color="#FFD700", linestyle=":", alpha=0.9,
-                linewidth=2.2, label=f"前日終値: {base_price:.0f}",
-            )
-            # 線の値段をX軸の目盛りの列に札で出す（点数図の札と同じ見た目:
-            # 地は暗い色、字は線の色。裏の目盛りの数字は札で隠れる）。
-            x_tags: list[tuple[float, str]] = [(base_price, "#FFD700")]
-            if daily_iv and daily_iv > 0:
-                for mult in (0.5, 1.0, 1.5, 2.0):
-                    upper: float = base_price * (1 + daily_iv * mult)
-                    lower: float = base_price * (1 - daily_iv * mult)
-                    self.pnl_ax.axvline(
-                        x=upper, color="#FF4B4B", linestyle="--",
-                        linewidth=1.5, alpha=0.4,
-                    )
-                    self.pnl_ax.axvline(
-                        x=lower, color="#4BFFFF", linestyle="--",
-                        linewidth=1.5, alpha=0.4,
-                    )
-                    x_tags.append((upper, "#FF4B4B"))
-                    x_tags.append((lower, "#4BFFFF"))
-            self._draw_sigma_x_tags(self.pnl_ax, prices, x_tags)
+        self._draw_payoff_prices(view, prices, current_price, base_price, daily_iv, True)
 
         # Current P&L: prefer the directly-computed total (matches the table's
         # 合計損益 and is correct per-month); fall back to interpolating the
@@ -13582,17 +11943,7 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 pnl_label += f"  先物差: {fut_diff:+.0f}  IV差: {iv_diff:+.2f}"
             if base_price:
                 pnl_label += f"  先物前日差: {current_price - base_price:+.0f}"
-            self.pnl_ax.axhline(
-                y=current_pnl, color="#FF66FF", linestyle=":", alpha=0.7,
-                label=pnl_label,
-            )
-            # Value label at the left edge, styled like the mouse cursor label.
-            self.pnl_ax.text(
-                0.0, current_pnl, f" {pnl_label}",
-                transform=self.pnl_ax.get_yaxis_transform(),
-                fontsize=11, color="#FF66FF", va="center", ha="left",
-                bbox=dict(facecolor="black", alpha=0.7, edgecolor="none", pad=3),
-            )
+            self._draw_payoff_value(layer, current_pnl, pnl_label)
 
         # Upside break-even of the IV変動 (day_adj) curve: how far the futures
         # must rise before the position stops losing once IV falls with the
@@ -13611,36 +11962,94 @@ class PayoffDiagramChart(QtWidgets.QWidget):
             else:
                 be_text = "上昇損益分岐(IV変動): 上値に交点なし（現状で利益方向 or 全域で損）"
                 be_color = "#AAAAAA"
-            self.pnl_ax.text(
-                0.5, 0.99, be_text, transform=self.pnl_ax.transAxes,
-                fontsize=10, color=be_color, ha="center", va="top",
-                bbox=dict(facecolor="black", alpha=0.7, edgecolor="none", pad=3),
+            layer.text(
+                0.5, 0.99, be_text, xycoords=PgPanel.AXES,
+                fontsize=10, color=be_color, ha="center", va="top", zorder=3,
+                bbox=dict(fc="#000000", alpha=0.7),
             )
 
-        # Futures entry price markers
-        if futures_entries:
-            for entry_price, lots in futures_entries:
-                sign: str = "+" if lots > 0 else ""
-                self.pnl_ax.axvline(
-                    x=entry_price, color="#8A2BE2", linestyle="--", alpha=0.9,
-                    linewidth=2.2, label=f"先物建値 {sign}{lots}: {entry_price:.0f}",
-                )
+        self._draw_futures_entries(layer, futures_entries)
+        layer.end()
 
         title: str = "損益"
         if greeks_str:
             title += f"    {greeks_str}"
         if iv_diff is not None:
             title += f"  IV差:{iv_diff:+.2f}"
-        self.pnl_ax.set_title(title)
+        view.title.setText(title)
         self._pnl_title = title
         self._sync_iv_hist_title()
-        # X軸名（原資産価格）は出さない。その行に先物σの値段の札を置く。
-        self.pnl_ax.set_ylabel("損益 (千円)")
-        self.pnl_ax.legend(loc="upper right", fontsize=8, framealpha=0.7)
-        self.pnl_ax.grid(True, alpha=0.3)
+        view.set_ylabel("損益 (千円)")
+        view.finish(self._payoff_key())
 
-        self._init_cursor("pnl", self.pnl_ax)
-        self._draw_chart_tab(self.pnl_fig, self.pnl_canvas)
+    def _payoff_key(self) -> tuple:
+        """これが変わったら、損益・Greeks の拡大をやめて全体を出し直す。"""
+        return (
+            self.mode_combo.currentIndex(), self.price_range_spin.value(),
+            tuple(
+                (pos.get("vt_symbol", ""), pos["label"], pos["lots"])
+                for pos in self.sim_positions
+                if pos.get("enabled", True) and not pos.get("closed", False)
+            ),
+        )
+
+    @staticmethod
+    def _draw_payoff_curves(
+        layer: PayoffLayer, prices, now, day_same, day_adj, days: int
+    ) -> None:
+        layer.plot(prices, now, color="#ffffff", linewidth=2.5, label="現在")
+        layer.plot(prices, day_same, color="#00BFFF", linewidth=2, label=f"+{days}日(同IV)")
+        layer.plot(prices, day_adj, color="#FFD700", linewidth=2, label=f"+{days}日(IV変動)")
+
+    @staticmethod
+    def _draw_payoff_prices(
+        view: PayoffPgView, prices, current_price: float,
+        base_price: float | None, daily_iv: float | None, in_legend: bool,
+    ) -> None:
+        """現在値・前日終値・0 の線と、ATM IV の日次バンド
+        （前日終値 × (1 ± 日次IV × 0.5/1.0/1.5/2.0)）。前日終値とバンドの値段は
+        横軸の下の行に札で出す（描いている価格の範囲の外の線は出さない）。"""
+        layer: PayoffLayer = view.panel.layer
+        dotted: dict = dict(linestyle=":", alpha=0.9, linewidth=2.2)
+        layer.axvline(current_price, color="#00FFFF", **dotted, **(
+            {"label": f"現在値: {current_price:.0f}"} if in_legend else {}))
+        layer.axhline(0.0, color="#00E676", alpha=0.6, linewidth=1.5)
+        tags: list[tuple[float, str]] = []
+        if base_price:
+            layer.axvline(base_price, color="#FFD700", **dotted, **(
+                {"label": f"前日終値: {base_price:.0f}"} if in_legend else {}))
+            tags.append((base_price, "#FFD700"))
+            if daily_iv and daily_iv > 0:
+                for mult in (0.5, 1.0, 1.5, 2.0):
+                    for sign, color in ((1, "#FF4B4B"), (-1, "#4BFFFF")):
+                        level: float = base_price * (1 + sign * daily_iv * mult)
+                        layer.axvline(
+                            level, color=color, linestyle="--", linewidth=1.5, alpha=0.4)
+                        tags.append((level, color))
+        view.price_axis.set_tags([
+            tag for tag in tags if len(prices) and prices[0] <= tag[0] <= prices[-1]])
+
+    @staticmethod
+    def _draw_payoff_value(layer: PayoffLayer, value: float, label: str) -> None:
+        """現在の値の横線と、左端の札。"""
+        layer.axhline(
+            value, color="#FF66FF", linestyle=":", alpha=0.7, linewidth=1.5, label=label)
+        layer.text(
+            0.0, value, f" {label}", xycoords=PgPanel.LEFT,
+            fontsize=11, color="#FF66FF", va="center", ha="left", zorder=3,
+            bbox=dict(fc="#000000", alpha=0.7),
+        )
+
+    @staticmethod
+    def _draw_futures_entries(
+        layer: PayoffLayer, futures_entries: list[tuple[float, int]] | None
+    ) -> None:
+        for entry_price, lots in futures_entries or []:
+            sign: str = "+" if lots > 0 else ""
+            layer.axvline(
+                entry_price, color="#8A2BE2", linestyle="--", alpha=0.9,
+                linewidth=2.2, label=f"先物建値 {sign}{lots}: {entry_price:.0f}",
+            )
 
     # ------------------------------------------------------------------
     #  Greeks calculation
@@ -13834,105 +12243,35 @@ class PayoffDiagramChart(QtWidgets.QWidget):
                 "vega": "Vega (千円/1%IV)",
             }
 
-        chart_info: list[tuple] = [
-            (self.delta_ax, self.delta_fig, self.delta_canvas, "delta", "Delta"),
-            (self.gamma_ax, self.gamma_fig, self.gamma_canvas, "gamma", "Gamma"),
-            (self.theta_ax, self.theta_fig, self.theta_canvas, "theta", "Theta"),
-            (self.vega_ax, self.vega_fig, self.vega_canvas, "vega", "Vega"),
-        ]
-
-        for ax, fig, canvas, key, title in chart_info:
-            ax.clear()
-            series: dict[str, list[float]] = greeks_data[key]
-            c: float = conv[key]
-
-            ax.plot(
-                prices, [v * c for v in series["now"]],
-                color="white", linewidth=2.5, label="現在",
+        for key, title, dec in (
+            ("delta", "Delta", 2), ("gamma", "Gamma", 6), ("theta", "Theta", 1), ("vega", "Vega", 2),
+        ):
+            view: PayoffPgView = self.payoff_views[key]
+            layer: PayoffLayer = view.panel.layer
+            layer.begin()
+            now, day_same, day_adj = (
+                [v * conv[key] for v in greeks_data[key][name]]
+                for name in ("now", "day_same", "day_adj")
             )
-            ax.plot(
-                prices, [v * c for v in series["day_same"]],
-                color="#00BFFF", linewidth=2, label=f"+{days}日(同IV)",
-            )
-            ax.plot(
-                prices, [v * c for v in series["day_adj"]],
-                color="#FFD700", linewidth=2, label=f"+{days}日(IV変動)",
-            )
-
-            ax.axvline(
-                x=current_price, color="#00FFFF", linestyle=":", alpha=0.9, linewidth=2.2,
-            )
-            ax.axhline(y=0, color="#00E676", linestyle="-", alpha=0.6)
-
-            # Base price (前日終値) + ATM IV daily bands (same as the 損益 tab)
-            if base_price:
-                ax.axvline(
-                    x=base_price, color="#FFD700", linestyle=":", alpha=0.9,
-                    linewidth=2.2,
-                )
-                gk_tags: list[tuple[float, str]] = [(base_price, "#FFD700")]
-                if daily_iv and daily_iv > 0:
-                    for mult in (0.5, 1.0, 1.5, 2.0):
-                        gk_upper: float = base_price * (1 + daily_iv * mult)
-                        gk_lower: float = base_price * (1 - daily_iv * mult)
-                        ax.axvline(
-                            x=gk_upper,
-                            color="#FF4B4B", linestyle="--", linewidth=1.5, alpha=0.4,
-                        )
-                        ax.axvline(
-                            x=gk_lower,
-                            color="#4BFFFF", linestyle="--", linewidth=1.5, alpha=0.4,
-                        )
-                        gk_tags.append((gk_upper, "#FF4B4B"))
-                        gk_tags.append((gk_lower, "#4BFFFF"))
-                # 損益タブと同じく、線の値段をX軸の目盛りの下の行に出す
-                self._draw_sigma_x_tags(ax, prices, gk_tags)
-
-            # Futures entry price markers
-            if futures_entries:
-                for entry_price, lots in futures_entries:
-                    sign: str = "+" if lots > 0 else ""
-                    ax.axvline(
-                        x=entry_price, color="#8A2BE2", linestyle="--",
-                        alpha=0.9, linewidth=2.2,
-                        label=f"先物建値 {sign}{lots}: {entry_price:.0f}",
-                    )
-
-            # Set tick label decimal places per Greek
-            decimals: dict[str, int] = {"delta": 2, "gamma": 6, "theta": 1, "vega": 2}
-            fmt: str = f"%.{decimals[key]}f"
-            ax.yaxis.set_major_formatter(plt.FormatStrFormatter(fmt))
+            self._draw_payoff_curves(layer, prices, now, day_same, day_adj, days)
+            self._draw_payoff_prices(view, prices, current_price, base_price, daily_iv, False)
+            self._draw_futures_entries(layer, futures_entries)
 
             # Current value: the 現在 curve at the current underlying price,
             # with a cursor-style value label at the left edge.
             if len(prices):
-                now_scaled: list[float] = [v * c for v in series["now"]]
-                current_g: float = float(np.interp(current_price, prices, now_scaled))
-                dec: int = decimals[key]
+                current_g: float = float(np.interp(current_price, prices, now))
                 g_label: str = f"現在{title}: {current_g:.{dec}f}"
                 if fut_diff is not None and iv_diff is not None:
                     g_label += f"  先物差: {fut_diff:+.0f}  IV差: {iv_diff:+.2f}"
                 if base_price:
                     g_label += f"  先物前日差: {current_price - base_price:+.0f}"
-                ax.axhline(
-                    y=current_g, color="#FF66FF", linestyle=":", alpha=0.7,
-                    label=g_label,
-                )
-                ax.text(
-                    0.0, current_g, f" {g_label}",
-                    transform=ax.get_yaxis_transform(),
-                    fontsize=11, color="#FF66FF", va="center", ha="left",
-                    bbox=dict(facecolor="black", alpha=0.7, edgecolor="none", pad=3),
-                )
+                self._draw_payoff_value(layer, current_g, g_label)
+            layer.end()
 
-            ax.set_title(title)
-            # X軸名（原資産価格）は出さない。その行に先物σの値段の札を置く。
-            ax.set_ylabel(ylabel[key])
-            ax.legend(loc="upper right", fontsize=8, framealpha=0.7)
-            ax.grid(True, alpha=0.3)
-
-            self._init_cursor(key, ax)
-            self._draw_chart_tab(fig, canvas)
+            view.title.setText(title)
+            view.set_ylabel(ylabel[key])
+            view.finish(self._payoff_key())
 
     # ------------------------------------------------------------------
     #  Results table

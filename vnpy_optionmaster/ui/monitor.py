@@ -144,6 +144,9 @@ class OptionMarketMonitor(MonitorTable):
         {"name": "net_pos", "display": "净持仓", "cell": PosCell},
     ]
 
+    # ティックをためて、まとめて書く間隔（ミリ秒）
+    REFRESH_MS: int = 100
+
     def __init__(self, option_engine: OptionEngine, portfolio_name: str) -> None:
         """"""
         super().__init__()
@@ -157,6 +160,15 @@ class OptionMarketMonitor(MonitorTable):
         self.underlying_option_map: dict[str, list] = defaultdict(list)
         # chain_symbol → {色を敷く銘柄の vt_symbol: (行の色, 代码の列の色)}
         self.delta_highlights: dict[str, dict[str, tuple[QtGui.QColor, QtGui.QColor]]] = {}
+
+        # まだ表に書いていない銘柄。先物が動くと全銘柄のIVとギリシャが変わるので、
+        # ティックごとには書かず、REFRESH_MS ごとに1回だけ書く。
+        self._dirty_prices: set[str] = set()        # 板・出来高も変わった銘柄
+        self._dirty_greeks: set[str] = set()        # IV・ギリシャが変わった銘柄
+        self._refresh_timer: QtCore.QTimer = QtCore.QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.setInterval(self.REFRESH_MS)
+        self._refresh_timer.timeout.connect(self.refresh_cells)
 
         self.init_ui()
         self.register_event()
@@ -353,19 +365,40 @@ class OptionMarketMonitor(MonitorTable):
         tick: TickData = event.data
 
         if tick.vt_symbol in self.option_symbols:
-            self.update_price(tick.vt_symbol)
-            self.update_impv(tick.vt_symbol)
-            self.update_greeks(tick.vt_symbol)
+            self._dirty_prices.add(tick.vt_symbol)
+            self._dirty_greeks.add(tick.vt_symbol)
         elif tick.vt_symbol in self.underlying_option_map:
-            option_symbols: list = self.underlying_option_map[tick.vt_symbol]
-
-            for vt_symbol in option_symbols:
-                self.update_impv(vt_symbol)
-                self.update_greeks(vt_symbol)
+            self._dirty_greeks.update(self.underlying_option_map[tick.vt_symbol])
         else:
             return
 
+        # 窓を閉じている間はためるだけ（開いたときに showEvent で書く）
+        if self.isVisible() and not self._refresh_timer.isActive():
+            self._refresh_timer.start()
+
+    def refresh_cells(self) -> None:
+        """たまっている銘柄を、今の値で表に書く。"""
+        prices, self._dirty_prices = self._dirty_prices, set()
+        greeks, self._dirty_greeks = self._dirty_greeks, set()
+
+        for vt_symbol in prices:
+            self.update_price(vt_symbol)
+        for vt_symbol in greeks:
+            self.update_impv(vt_symbol)
+            self.update_greeks(vt_symbol)
+
         self.update_delta_highlights()
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        """閉じている間にたまったぶんを、開いたらすぐに書く。"""
+        super().showEvent(event)
+        self.refresh_cells()
+
+    @staticmethod
+    def _set_text(cell: QtWidgets.QTableWidgetItem, text: str) -> None:
+        """変わったときだけ書く（同じ文字でも setText は描き直しになる）。"""
+        if cell.text() != text:
+            cell.setText(text)
 
     def process_trade_event(self, event: Event) -> None:
         """"""
@@ -386,7 +419,7 @@ class OptionMarketMonitor(MonitorTable):
         option: OptionData = cast(OptionData, self.option_engine.get_instrument(vt_symbol))
         if not option:
             return
-        option_cells["net_pos"].setText(str(option.net_pos))
+        self._set_text(option_cells["net_pos"], str(option.net_pos))
 
     def update_price(self, vt_symbol: str) -> None:
         """"""
@@ -412,19 +445,19 @@ class OptionMarketMonitor(MonitorTable):
         def _count(value: float | None) -> str:
             return "" if value is None else str(value)
 
-        option_cells["bid_price"].setText(_price(tick.bid_price_1))
-        option_cells["bid_volume"].setText(_count(tick.bid_volume_1))
-        option_cells["ask_price"].setText(_price(tick.ask_price_1))
-        option_cells["ask_volume"].setText(_count(tick.ask_volume_1))
+        self._set_text(option_cells["bid_price"], _price(tick.bid_price_1))
+        self._set_text(option_cells["bid_volume"], _count(tick.bid_volume_1))
+        self._set_text(option_cells["ask_price"], _price(tick.ask_price_1))
+        self._set_text(option_cells["ask_volume"], _count(tick.ask_volume_1))
 
         # 買値・売値のどちらかが無い（None か 0）ときは差を出さず空欄にする
         spread: float | None = None
         if tick.bid_price_1 and tick.ask_price_1:
             spread = tick.ask_price_1 - tick.bid_price_1
-        option_cells["price_spread"].setText("" if spread is None else f"{spread:.0f}")
+        self._set_text(option_cells["price_spread"], "" if spread is None else f"{spread:.0f}")
 
-        option_cells["volume"].setText(_count(tick.volume))
-        option_cells["open_interest"].setText(_count(tick.open_interest))
+        self._set_text(option_cells["volume"], _count(tick.volume))
+        self._set_text(option_cells["open_interest"], _count(tick.open_interest))
 
     def update_impv(self, vt_symbol: str) -> None:
         """"""
@@ -436,8 +469,8 @@ class OptionMarketMonitor(MonitorTable):
         if not option:
             return
 
-        option_cells["bid_impv"].setText(f"{option.bid_impv * 100:.2f}")
-        option_cells["ask_impv"].setText(f"{option.ask_impv * 100:.2f}")
+        self._set_text(option_cells["bid_impv"], f"{option.bid_impv * 100:.2f}")
+        self._set_text(option_cells["ask_impv"], f"{option.ask_impv * 100:.2f}")
 
     def update_greeks(self, vt_symbol: str) -> None:
         """"""
@@ -449,10 +482,10 @@ class OptionMarketMonitor(MonitorTable):
         if not option:
             return
 
-        option_cells["theo_delta"].setText(f"{option.theo_delta:.{self.greeks_precision}}")
-        option_cells["theo_gamma"].setText(f"{option.theo_gamma:.{self.greeks_precision}}")
-        option_cells["theo_theta"].setText(f"{option.theo_theta:.{self.greeks_precision}}")
-        option_cells["theo_vega"].setText(f"{option.theo_vega:.{self.greeks_precision}}")
+        self._set_text(option_cells["theo_delta"], f"{option.theo_delta:.{self.greeks_precision}}")
+        self._set_text(option_cells["theo_gamma"], f"{option.theo_gamma:.{self.greeks_precision}}")
+        self._set_text(option_cells["theo_theta"], f"{option.theo_theta:.{self.greeks_precision}}")
+        self._set_text(option_cells["theo_vega"], f"{option.theo_vega:.{self.greeks_precision}}")
 
 
 class OptionGreeksMonitor(MonitorTable):
@@ -578,8 +611,18 @@ class OptionGreeksMonitor(MonitorTable):
         self.event_engine.register(EVENT_TRADE, self.signal_trade.emit)
         self.event_engine.register(EVENT_POSITION, self.signal_position.emit)
 
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        """閉じている間は書かないので、開いたら全部を今の値にする。"""
+        super().showEvent(event)
+        portfolio: PortfolioData = self.option_engine.get_portfolio(self.portfolio_name)
+        for underlying in portfolio.underlyings.values():
+            self.update_underlying(underlying)
+
     def process_tick_event(self, event: Event) -> None:
         """"""
+        if not self.isVisible():
+            return
+
         tick: TickData = event.data
 
         if tick.vt_symbol not in self.underlying_option_map:
@@ -589,6 +632,9 @@ class OptionGreeksMonitor(MonitorTable):
 
     def process_trade_event(self, event: Event) -> None:
         """"""
+        if not self.isVisible():
+            return
+
         trade: TradeData = event.data
         if trade.vt_symbol not in self.option_symbols:
             return
@@ -597,6 +643,9 @@ class OptionGreeksMonitor(MonitorTable):
 
     def process_position_event(self, event: Event) -> None:
         """"""
+        if not self.isVisible():
+            return
+
         position: PositionData = event.data
         if position.vt_symbol not in self.option_symbols:
             return
@@ -605,8 +654,13 @@ class OptionGreeksMonitor(MonitorTable):
 
     def update_underlying_tick(self, vt_symbol: str) -> None:
         """"""
-        underlying: UnderlyingData = cast(UnderlyingData, self.option_engine.get_instrument(vt_symbol))
-        self.update_row(vt_symbol, "标的", underlying)
+        self.update_underlying(
+            cast(UnderlyingData, self.option_engine.get_instrument(vt_symbol))
+        )
+
+    def update_underlying(self, underlying: UnderlyingData) -> None:
+        """先物と、その先物の限月・オプション・合計の行を書く。"""
+        self.update_row(underlying.vt_symbol, "标的", underlying)
 
         for chain in underlying.chains.values():
             self.update_row(chain.chain_symbol, "期权链", chain)
@@ -740,7 +794,17 @@ class OptionChainMonitor(MonitorTable):
 
         self.event_engine.register(EVENT_TIMER, self.signal_timer.emit)
 
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        """閉じている間は書かないので、開いたらすぐに書く。"""
+        super().showEvent(event)
+        self.update_cells()
+
     def process_timer_event(self, event: Event) -> None:
+        """"""
+        if self.isVisible():
+            self.update_cells()
+
+    def update_cells(self) -> None:
         """"""
         portfolio: PortfolioData = self.option_engine.get_portfolio(self.portfolio_name)
 
